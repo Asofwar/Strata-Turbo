@@ -544,6 +544,11 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
         message.pop("_call_id", None)
         for call in message.get("tool_calls") or []:
             call.pop("_call_id", None)
+def require_messages(messages: list) -> None:
+    """A chat request with no message at all is a 400 (OpenAI: "empty array. Expected an array with minimum length 1"); the
+    template would otherwise render just the assistant turn and the model would answer nothing."""
+    if not messages:
+        raise ValueError("messages must be a non-empty list: send at least one message")
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
