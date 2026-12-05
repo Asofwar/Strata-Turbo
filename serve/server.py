@@ -8,6 +8,8 @@ non-stream), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, G
 Image generation (optional, when the config has an "images" section): POST /v1/images/generations (OpenAI's shape,
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
+Speech recognition (optional, when the config has a "speech" section): POST /v1/audio/transcriptions (OpenAI's shape)
+and audio parts in chat and Responses requests, transcribed on the CPU with onnx-asr (serve/speech.py).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
 ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
@@ -80,6 +82,7 @@ from serve.structured import StructuredOutputError, format_schema, prepare_forma
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve import speech as speech_api  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -3616,6 +3619,7 @@ class Service:
         self._grammar_cache = {}                          # grammar text -> compiled grammar (the same tools each turn)
         self._grammar_said = set()                        # the reasons a request ran unconstrained, said once each
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
+        self.speech = None                                # serve/speech.py's Speech when the config has "speech"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
                             tokenizer.encode("<|endoftext|>", parse_special=True))
@@ -4406,6 +4410,7 @@ class Service:
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
+            "speech_recognition": self.speech.status() if self.speech is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
@@ -6344,6 +6349,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
+                                 "speech_recognition": svc.speech is not None,
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
@@ -6464,6 +6470,9 @@ def make_handler(svc: Service):
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                                headers={"Retry-After": int(ra)} if ra else None)
                 return
+            if path.startswith("/v1/audio/"):                # multipart, not JSON (serve/speech.py)
+                self._audio(path)
+                return
             reserved = False
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -6528,6 +6537,8 @@ def make_handler(svc: Service):
                     return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
+                if path in ("/v1/chat/completions", "/v1/responses"):
+                    req = self._hear(req)
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -6587,6 +6598,11 @@ def make_handler(svc: Service):
                 self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
             except EngineDied as e:                          # before the answer started (not streamed)
                 self._json(503, {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}})
+            except speech_api.SpeechUnavailable as e:        # the recognizer is set up but cannot run
+                print(f"[strata] 503: {e}", flush=True)
+                self._json(503, responses_error_body(str(e), "server_error", code="speech_unavailable")
+                           if path == "/v1/responses" else {"error": {"type": "server_error",
+                                                                      "code": "speech_unavailable", "message": str(e)}})
             except EngineStuck as e:                         # an unload or restart that could not end the engine
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
 
@@ -6611,6 +6627,57 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+
+        def _hear(self, req):
+            """Audio parts of a chat or Responses request -> their transcripts as text (serve/speech.py).  Without the
+            config's "speech" section the request is unchanged: chat leaves the audio out, /v1/responses refuses it."""
+            if svc.speech is None:
+                n = speech_api.count_audio(req)
+                if n:
+                    print(f"[strata] {n} audio part(s) left out of the prompt: speech recognition is not set up (the "
+                          "config's \"speech\" section, docs/SPEECH.md)", flush=True)
+                return req
+            req, n = speech_api.hear(req, svc.speech)
+            if n:
+                svc.last_request_at = time.time()
+            return req
+
+        def _audio(self, path):
+            """POST /v1/audio/transcriptions (serve/speech.py): OpenAI's multipart request, on the CPU, outside the GPU's
+            turn (a chat request runs meanwhile)."""
+            try:
+                body = self._body()
+                if path != "/v1/audio/transcriptions":
+                    self._json(404, {"error": {"type": "invalid_request_error", "message":
+                                               "only /v1/audio/transcriptions is served (no translations or speech)"}})
+                    return
+                if svc.speech is None:
+                    self._json(404, {"error": {"type": "invalid_request_error", "code": "speech_not_set_up",
+                                               "message": "speech recognition is not set up on this server (the "
+                                                          "config's \"speech\" section, docs/SPEECH.md)"}})
+                    return
+                job = speech_api.parse_request(speech_api.multipart(body, self.headers.get("Content-Type") or ""))
+                svc.last_request_at = time.time()
+                result = svc.speech.transcribe(job["audio"], job["language"], job["model"])
+            except speech_api.SpeechError as e:
+                print(f"[strata] 400 speech: {e}", flush=True)
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except speech_api.SpeechUnavailable as e:
+                print(f"[strata] 503: {e}", flush=True)
+                self._json(503, {"error": {"type": "server_error", "code": "speech_unavailable", "message": str(e)}})
+                return
+            ctype, out = speech_api.response(result, job["response_format"])
+            if isinstance(out, dict):
+                self._json(200, out)
+                return
+            data = out.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self._cors()
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -8153,6 +8220,20 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                   "again", flush=True)
         print(f"[strata] image generation: {svc.images.model} {icfg.get('quant') or ''} on "
               f"{icfg.get('backend') or '?'} (POST /v1/images/generations; GPU policy {svc.images.policy})", flush=True)
+    if cfg.get("speech"):                               # speech recognition on the CPU (serve/speech.py), opt-in
+        scfg = dict(cfg["speech"]) if isinstance(cfg["speech"], dict) else cfg["speech"]
+        if isinstance(scfg, dict) and scfg.get("models") is None and scfg.get("model") is not None:
+            scfg["models"] = {"default": scfg.pop("model")}
+        if isinstance(scfg, dict) and isinstance(scfg.get("models"), dict):
+            scfg["models"] = {k: ({**v, "path": os.path.abspath(os.path.join(cfg.get("cwd") or ".", v["path"]))}
+                                  if isinstance(v, dict) and isinstance(v.get("path"), str) else v)
+                              for k, v in scfg["models"].items()}
+        try:
+            svc.speech = speech_api.Speech(scfg)
+        except ValueError as e:
+            raise SystemExit(f"[strata] config: {e}")
+        print(f"[strata] speech recognition on the CPU ({svc.speech.threads} threads): {svc.speech.describe()} "
+              "(POST /v1/audio/transcriptions; audio in chat and Responses requests is transcribed)", flush=True)
     if cfg.get("prevent_sleep") is not None and not isinstance(cfg["prevent_sleep"], bool):
         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
     from serve.keepawake import KeepAwake

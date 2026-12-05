@@ -1733,8 +1733,8 @@ It is **stateless**: nothing is stored, so the client sends the whole conversati
 with `store: false`). `previous_response_id`, `conversation`, `item_reference` items, `background` and the
 retrieve/delete/cancel endpoints all need responses kept on the server, so they are refused with an error that says
 so (`background` returns at once and is polled with GET, which needs the same store). Stored `prompt` templates,
-`input_audio`, an opaque `compaction` item from another server, and `tool_search_call`/`tool_search_output` are
-refused too.
+`input_audio` (unless speech recognition is set up: [SPEECH.md](SPEECH.md)), an opaque `compaction` item from another
+server, and `tool_search_call`/`tool_search_output` are refused too.
 
 | Request | What Strata does |
 | --- | --- |
