@@ -118,7 +118,9 @@ def _ffmpeg(raw: bytes, timeout_s: float):
         return None
     import numpy as np
     try:
-        p = subprocess.run([exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-f", "f32le",
+        # the pipe only: a playlist format (HLS, concat) in the upload must not make ffmpeg open files or URLs
+        p = subprocess.run([exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
+                            "-i", "pipe:0", "-map", "0:a:0", "-f", "f32le",
                             "-ac", "1", "-ar", "16000", "pipe:1"], input=raw, capture_output=True, timeout=timeout_s)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SpeechError(f"ffmpeg could not read the audio ({e})") from None

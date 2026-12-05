@@ -120,6 +120,14 @@ class Decode(unittest.TestCase):
         self.assertEqual(rate, 16000)
         self.assertAlmostEqual(len(x) / rate, 1.0, delta=0.05)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not on PATH")
+    def test_a_playlist_opens_no_files(self):
+        """An HLS playlist as the upload must not make ffmpeg read a local file (or fetch a URL)."""
+        m3u8 = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n"
+        with mock.patch.object(speech_api, "_soundfile", lambda raw: None):
+            with self.assertRaises(speech_api.SpeechError):
+                speech_api.decode(m3u8)
+
     def test_resample(self):
         x = np.zeros(12000, dtype=np.float32)
         self.assertEqual(speech_api.resample(x, 48000)[1], 48000)      # onnx-asr resamples this one itself
