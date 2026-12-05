@@ -8330,8 +8330,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     for key in ("constrained_tools", "constrained_json"):   # opt-in: serve/grammar.py
         val = cfg.get(key, False)
         if not isinstance(val, bool) and not (key == "constrained_tools" and val == "strict"):
-            raise SystemExit(f"[strata] config \"{key}\" must be true or false"
-                             f"{' or "strict"' if key == 'constrained_tools' else ''}, not {val!r}")
+            also = ' or "strict"' if key == "constrained_tools" else ""     # outside the f-string: Python 3.10/3.11
+            raise SystemExit(f"[strata] config \"{key}\" must be true or false{also}, not {val!r}")
         setattr(svc, key, val)
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
