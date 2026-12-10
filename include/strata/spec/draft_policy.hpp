@@ -13,6 +13,10 @@
 // and takes the lookup window only when its best E/cost beats the MTP's by `margin`. Costs are the measured round
 // times per window size (EMA; sizes not seen yet are scaled from seen ones by a prior shape), so the policy adapts
 // to the machine and the context length. It only chooses which drafts to verify: the output is unchanged.
+//
+// Window sizes: every size from 1 to max_t is allowed unless set_sizes() narrows them. A size the verifier cannot
+// hold (its window graph found no VRAM) is dropped with disable(); a lookup or chain then takes the largest allowed
+// size that fits its proposal (--lookup-max-t: a few long lookup sizes, each its own window graph).
 #pragma once
 
 #include <array>
@@ -21,7 +25,7 @@ namespace strata::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 8;
+    static constexpr int kMaxT = 16;
     static constexpr int kBuckets = 4;
 
     explicit DraftPolicy(int max_t, double margin = 0.03);
@@ -49,6 +53,15 @@ public:
     /// follow from the drafts' acceptance alone (a window's size changes the kernels, and with them the rounding)
     void set_fixed_cost(bool on) { fixed_cost_ = on; }
 
+    /// The window sizes a lookup or chained window may use, as a bit mask (bit t = size t; bit 1 is always kept).
+    void set_sizes(unsigned mask);
+    void disable(int t);                   // drop one size (its window graph did not fit)
+    bool allowed(int t) const { return t >= 1 && t <= max_t_ && ((sizes_ >> t) & 1u); }
+    /// The largest allowed size <= t (1 if none).
+    int fit(int t) const;
+    int max_t() const { return max_t_; }
+    unsigned sizes() const { return sizes_; }
+
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
@@ -57,6 +70,7 @@ private:
     int max_t_;
     double margin_;
     bool fixed_cost_ = false;
+    unsigned sizes_ = ~0u;                                 // allowed window sizes (bit t)
     std::array<double, kMaxT + 1> cost_{}, cost_n_{};      // round ms by window size
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
