@@ -205,6 +205,85 @@ ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thin
 # #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
+
+# zsariboga/Strata (opt-in, the config's "name_guard"): a file-writing tool call whose file name the user did not give, while the
+# user's last message names a file with the same extension, is not sent to the client.  The model gets a tool error
+# that names the expected file instead and goes on in the same reply (a 3-bit model "translates" rapor.json into
+# report.json).  Once per name and request: a model that insists after the error is let through.
+# The tools whose arguments can create a file: the path itself, or a script / command that writes one (a model often
+# writes report.json from inside the analyze.py it creates).  Every string argument is read.
+NAME_GUARD_TOOLS = {"write", "create_file", "write_file", "edit", "bash", "execute", "shell", "run_command",
+                    "apply_patch", "exec_command"}     # (the last two: Codex CLI)
+_FILE_NAME = re.compile(r"(?<![\w.])(\w[\w\-]*\.[A-Za-z][A-Za-z0-9]{0,5})(?![\w\-])")   # a path's last part too
+
+
+def last_user_text(messages) -> str:
+    """The text of the last message the user wrote: role "user", its text parts only (an Anthropic tool_result block
+    and an OpenAI "tool" message are tool output, not the user's words)."""
+    for m in reversed(messages or []):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            text = c
+        elif isinstance(c, list):
+            text = "\n".join(p.get("text") or "" for p in c if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+        else:
+            text = ""
+        # opencode's <env> block (moved into a user message by env_to_user, or sent there) is not the user's words
+        text = re.sub(r"(?s)(?:[^\n]*environment you are running in:\n)?<env>.*?</env>", "", text)
+        if text.strip():
+            return text
+    return ""
+
+
+def conversation_text(messages) -> str:
+    """Every text of the conversation but the system prompt: the messages and the calls' arguments.  A name found
+    here was already part of the work (a file that exists, one the model was told about), so it is never refused."""
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get("role") == "system":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            out.append(c)
+        elif isinstance(c, list):
+            out += [str(p.get("text") or p.get("content") or "") for p in c if isinstance(p, dict)]
+        for tc in m.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                out.append(json.dumps(tc.get("function") or tc, ensure_ascii=False))
+    return "\n".join(out)
+
+
+def name_guard_reason(call, user_text: str, prompt_text: str, seen: set) -> str | None:
+    """Why this call is held back (a tool error text), or None.  `user_text`: the user's last own message;
+    `prompt_text`: the whole rendered prompt (a name already in the conversation is never refused)."""
+    args = getattr(call, "arguments", None)
+    if getattr(call, "name", "") not in NAME_GUARD_TOOLS or not isinstance(args, dict):
+        return None
+    asked = set(_FILE_NAME.findall(user_text or ""))
+    if not asked:
+        return None
+    by_ext: dict[str, set] = {}
+    for m in asked:
+        by_ext.setdefault(m.rsplit(".", 1)[1].lower(), set()).add(m)
+    names = []
+    for k, v in args.items():
+        if isinstance(v, str):
+            if k in ("filePath", "file_path", "path", "filename") and v and "\n" not in v:
+                names.append(re.split(r"[\\/]", v)[-1])     # the file the call writes
+            names += _FILE_NAME.findall(v)                  # names inside a script, a command, an edit
+    for base in dict.fromkeys(names):
+        if "." not in base or base in seen or base in asked or base in prompt_text:
+            continue
+        want = by_ext.get(base.rsplit(".", 1)[1].lower())
+        if not want:
+            continue
+        seen.add(base)
+        return (f"Error: not run. The task names the file {', '.join(sorted(want))}; this call uses {base} instead. "
+                f"Use the exact file names the user gave (do not translate or rename them) and send the call again.")
+    return None
+
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
@@ -3519,6 +3598,8 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.name_guard = False                       # opt-in: see name_guard_reason (the config's "name_guard")
+        self._guard_tl = threading.local()            # (encode_prompt -> _run, one request per thread)
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -4449,6 +4530,9 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if self.name_guard and store:   # name_guard: the user's own last words, for this thread's request (_run)
+            self._guard_tl.user_text = last_user_text(messages)
+            self._guard_tl.conv_text = conversation_text(messages)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
@@ -4975,9 +5059,15 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
+                    name_seen: set = set()          # name_guard: file names already refused once
+                    prompt_text = None              # (the conversation's text, read only when a guarded call comes)
+                    guard_user = getattr(self._guard_tl, "user_text", "") if self.name_guard else ""
+                    guard_on = self.name_guard and gs is None   # (a grammar session follows every token)
                     for ev in opening:
                         yield "event", ev
                     while True:
+                        held = None                     # name_guard: a guarded call's events until it is whole
+                        veto = None                     # the tool error that replaces a refused call
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
@@ -5032,11 +5122,39 @@ class Service:
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
-                                        answered = True
-                                    yield "event", ev
+                                    if guard_on and ev.kind == "tool_start" and \
+                                            getattr(ev.call, "name", "") in NAME_GUARD_TOOLS:
+                                        held = [ev]             # sent once the call is whole and allowed
+                                        continue
+                                    if held is not None or (guard_on and ev.kind == "tool_call" and
+                                                            getattr(ev.call, "name", "") in NAME_GUARD_TOOLS):
+                                        # (a call that arrives whole, not streamed, has sent nothing yet either)
+                                        held = (held or []) + [ev]
+                                        if ev.kind != "tool_call":
+                                            continue
+                                        if prompt_text is None:
+                                            prompt_text = getattr(self._guard_tl, "conv_text", "") or ""
+                                        veto = name_guard_reason(ev.call, guard_user, prompt_text, name_seen)
+                                        if os.environ.get("STRATA_NAME_GUARD_DEBUG"):
+                                            _cands = [m for v in (ev.call.arguments or {}).values() if isinstance(v, str)
+                                                      for m in _FILE_NAME.findall(v)]
+                                            print(f"[strata] name_guard check: {ev.call.name} user={guard_user[:80]!r} "
+                                                  f"cands={sorted(set(_cands))[:8]} in_prompt="
+                                                  f"{[c for c in set(_cands) if c in prompt_text][:8]} veto={bool(veto)}",
+                                                  flush=True)
+                                        if veto:
+                                            break
+                                        out_evs, held = held, None
+                                    else:
+                                        out_evs = [ev]
+                                    for e2 in out_evs:
+                                        if self.reasoning_loop_recovery and e2.kind == "reasoning":
+                                            reasoning_text += e2.text or ""
+                                        if e2.kind in ("content", "tool_start", "tool_call"):
+                                            answered = True
+                                        yield "event", e2
+                                if veto:
+                                    break
                                 if evs:
                                     last_out = time.perf_counter()
                                 elif time.perf_counter() - last_out >= KEEPALIVE_S:
@@ -5111,6 +5229,34 @@ class Service:
                             tail_ids = list(getattr(self.engine, "drained", None) or [])
                             recover_prompt += tail_ids
                             raw_ids += tail_ids
+                        if held is not None and not veto:   # a guarded call the pass ended inside: send what came
+                            for e2 in held:
+                                yield "event", e2
+                            held = None
+                        if veto and not cancel.is_set():
+                            # name_guard: the refused call stays out of the reply; the model reads a tool error as its
+                            # result and goes on in the same reply (a new assistant turn the client never sees).  The
+                            # tokens the engine wrote between the STOP and its DONE are in its live state, so the next
+                            # pass extends them instead of reading the whole prompt again (a GDN model cannot rewind).
+                            tail_ids = list(getattr(self.engine, "drained", None) or [])
+                            closed = bool(tail_ids) and tail_ids[-1] in self.stop_ids
+                            text = (("" if closed else "<|im_end|>") + "\n<|im_start|>user\n<tool_response>\n" + veto +
+                                    "\n</tool_response><|im_end|>\n<|im_start|>assistant\n" +
+                                    ("<think>\n" if thinking else "<think>\n\n</think>\n\n"))
+                            extra = self.tok.encode(text, parse_special=True)
+                            if max_new - n - len(tail_ids) - len(extra) >= 1:
+                                print(f"[strata] name_guard: {veto[:160]}", flush=True)
+                                raw_ids += tail_ids
+                                n += len(tail_ids)
+                                for t in extra:
+                                    n += 1
+                                    raw_ids.append(t)
+                                    detok.push(t)
+                                parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True,
+                                                      recover=self.tool_call_recovery)
+                                prompt = list(prompt) + seg + tail_ids + extra
+                                finish = "length"
+                                continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -8198,6 +8344,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.name_guard = bool(cfg.get("name_guard", False))     # zsariboga/Strata: opt-in, off by default
     if cfg.get("ban_scripts"):                          # opt-in: e.g. ["han", "hangul", "kana"]
         try:
             svc.script_ban = bias_api.script_ban(svc.tok, list(cfg["ban_scripts"]))

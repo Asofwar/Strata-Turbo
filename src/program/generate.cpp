@@ -86,6 +86,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/pack_bpe_codec.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
@@ -787,6 +788,14 @@ struct Options {
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
+    /// --lookup-max-t N (opt-in, 0 = the --spec + 2 rule; zsariboga/Strata): prompt-lookup windows up to N tokens
+    /// (<= kVerifyMaxT) while the MTP keeps its --spec windows.  A copy-heavy turn (an edit that rewrites a file)
+    /// accepts nearly every lookup draft, so its decode is bound by the window length.  Each window size is a graph of
+    /// its own (~20-35 MiB of VRAM), so only --lookup-sizes get one past the MTP's sizes; a size whose graph finds no
+    /// VRAM is dropped.
+    int lookup_max_t = 0;
+    /// --lookup-sizes A,B,.. : the lookup window sizes above the MTP's (default with --lookup-max-t N: MTP+1, MTP+2, N)
+    std::string lookup_sizes;
     /// --mtp-hnorm stream (opt-in): the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
     /// its own (llama.cpp's qwen4exp MTP graph) instead of one RMS over all four (the default, tools/mtp_probe.py).
     bool mtp_hnorm_stream = false;
@@ -949,6 +958,9 @@ void usage() {
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
+                 "  --lookup-max-t N     opt-in: prompt-lookup windows up to N (<= 8) tokens (the MTP keeps --spec);\n"
+                 "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
+                 "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N)\n"
                  "  --spec N             the MTP drafter's verify window: how many tokens it proposes per check (setup\n"
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
@@ -1081,6 +1093,57 @@ void usage() {
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
+// STRATA_SUFFIX_SHADOW=1 (opt-in; alesha-pro/Strata, upstream PR 8308): the suffix drafter's lazy JSON-escaped and
+// unified-diff shadows, so a tool call that quotes a file of the prompt inside a JSON string (write_file, a patch)
+// is drafted from it although its tokens differ.  The pack's tokenizer (vocab.json, merges.txt) is loaded once.
+strata::spec::ShadowCodec suffix_shadow_codec(const std::string& pack_dir) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_SUFFIX_SHADOW"); return e != nullptr && e[0] == '1'; }();
+    if (!on || pack_dir.empty()) return {};
+    static strata::spec::PackBpeCodec codec;
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        std::string bpe_err;
+        if (codec.load(pack_dir, bpe_err)) {
+            (void) codec.preload_merges();
+            std::fprintf(stderr, "strata generate: STRATA_SUFFIX_SHADOW=1: JSON / diff shadow drafts on (%zu tokens)\n",
+                         codec.vocab_size());
+        } else {
+            std::fprintf(stderr, "strata generate: STRATA_SUFFIX_SHADOW=1 ignored: %s\n", bpe_err.c_str());
+        }
+    });
+    return codec.ready() ? codec.shadow_codec() : strata::spec::ShadowCodec{};
+}
+
+// The window sizes the draft policy may give a lookup or chained window: every size up to --spec, unless
+// --lookup-max-t is on - then the MTP's own sizes and --lookup-sizes (default MTP+1, MTP+2 and --spec).
+unsigned lookup_size_mask(const Options& o) {
+    if (o.lookup_max_t <= 0) return ~0u;
+    const int s_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+    unsigned m = 0;
+    for (int t = 1; t <= s_mtp; ++t) m |= 1u << t;
+    if (o.lookup_sizes.empty()) {
+        for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
+            if (t <= o.spec) m |= 1u << t;
+    } else {
+        size_t at = 0;
+        while (at < o.lookup_sizes.size()) {
+            const int t = std::atoi(o.lookup_sizes.c_str() + at);
+            if (t >= 2 && t <= o.spec) m |= 1u << t;
+            const size_t c = o.lookup_sizes.find(',', at);
+            if (c == std::string::npos) break;
+            at = c + 1;
+        }
+    }
+    return m;
+}
+
+std::string size_list(unsigned m, int max_t) {
+    std::string r;
+    for (int t = 1; t <= max_t; ++t)
+        if ((m >> t) & 1u) r += (r.empty() ? "" : ",") + std::to_string(t);
+    return r;
+}
+
 int chain_tail(const strata::spec::SuffixDrafter& sfx, const int32_t* pending, int n_pending, std::vector<int32_t>& tail) {
     const std::vector<int32_t>& h = sfx.history();
     const int keep = std::max(0, std::min((int) h.size(), 64 - n_pending));
@@ -2736,6 +2799,8 @@ int main(int argc, char** argv) {
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
+        else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
+        else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
         else if (a == "--mtp-hnorm") {
@@ -3257,6 +3322,11 @@ int main(int argc, char** argv) {
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+    }
+    // --lookup-max-t N (opt-in): lookup windows up to N tokens, the MTP's stay at --spec
+    if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
+        if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
+        o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyMaxT));
     }
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
     // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
@@ -11436,11 +11506,36 @@ int main(int argc, char** argv) {
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 (opt-in): unset = the plain suffix drafter
+        if (o.suffix_draft > 0 || o.lookup_chain > 0)
+            if (const strata::spec::ShadowCodec sc = suffix_shadow_codec(o.pack); sc.encode != nullptr) sfx.set_shadow_codec(sc);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         policy.set_fixed_cost(strata::core::deterministic());
         // spec_t= / spec_s= (request keys): a request with its own window caps learns in its own policy, one per pair of
         // caps, so requests with other caps do not move the start-up policy's measured costs and MTP outcomes
         std::map<int, strata::spec::DraftPolicy> cap_policies;
+        policy.set_sizes(lookup_size_mask(o));
+        if (o.lookup_max_t > 0)
+            std::fprintf(stderr, "strata serve: --lookup-max-t %d: MTP windows up to %d tokens, window sizes %s\n",
+                         o.lookup_max_t, S_mtp, size_list(policy.sizes(), S).c_str());
+        // --lookup-max-t: a lookup window's graph is captured before its round; a size whose graph finds no VRAM is
+        // dropped for good (no policy picks it again) and the round takes the next smaller allowed size.
+        // -1: a capture failed for another reason (err says why).
+        auto graph_fits = [&](strata::spec::DraftPolicy& pl, int t) -> int {
+            while (t > 1) {
+                bool no_vram = false;
+                if (ver.prepare(t, no_vram, err)) return t;
+                if (!no_vram) return -1;
+                policy.disable(t);
+                for (auto& cp : cap_policies) cp.second.disable(t);
+                pl.disable(t);
+                std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
+                                     "sizes left %s (a larger --vram-reserve-mib keeps it)\n", t,
+                             size_list(policy.sizes(), S).c_str());
+                t = pl.fit(t - 1);
+            }
+            return 1;
+        };
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
@@ -13642,7 +13737,13 @@ int main(int argc, char** argv) {
                 for (int64_t q = a; q < b;) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
-                    const int T = (int) std::min<int64_t>(S, b - q);
+                    int T = (int) std::min<int64_t>(S, b - q);
+                    // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
+                    // one whose graph finds no VRAM is dropped as in decode
+                    if (o.lookup_max_t > 0) {
+                        T = graph_fits(policy, policy.fit(T));
+                        if (T < 0) { e = err; return false; }
+                    }
                     for (int t = 0; t < T; ++t) {
                         win[(size_t) t] = (int32_t) cur[(size_t) (q + t)];
                         nxt[(size_t) t] = (int32_t) cur[(size_t) (q + t + 1)];
@@ -14613,6 +14714,7 @@ int main(int argc, char** argv) {
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
+                sfx.set_prompt_len(ids.size());
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -14640,8 +14742,9 @@ int main(int argc, char** argv) {
             if (draft_cap_back.m != nullptr) mtp.set_max_drafts(S_mtp_r - 1);
             strata::spec::DraftPolicy* pol_p = &policy;
             if (caps_req) {
-                auto it = cap_policies.try_emplace(S_r * 16 + S_mtp_r, S_r).first;
+                auto [it, made] = cap_policies.try_emplace(S_r * 16 + S_mtp_r, S_r);
                 it->second.set_fixed_cost(strata::core::deterministic());
+                if (made) it->second.set_sizes(policy.sizes());   // the sizes still allowed (--lookup-max-t)
                 pol_p = &it->second;
             }
             strata::spec::DraftPolicy& pol = *pol_p;
@@ -15268,7 +15371,7 @@ int main(int argc, char** argv) {
                     {
                         const double now = ms_now();
                         const int c = A.spec ? 1 : 0;
-                        if (A.sfx) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; }
+                        if (A.sfx) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; if (o.suffix_draft > 0) sfx.observe(A.T - 1, a); }
                         if (A.seq > 0 && !last) policy.observe(A.sfx, A.T, a, A.sfx_match, now - last_verdict);
                         cls_ms[c] += now - last_verdict;
                         cls_tok[c] += a + 1;
@@ -15408,6 +15511,11 @@ int main(int argc, char** argv) {
                     if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = pol.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
+                        if (pk.lookup && o.lookup_max_t > 0) {
+                            const int t = graph_fits(pol, T);
+                            if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            T = t;
+                        }
                     }
                 }
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
@@ -15423,6 +15531,11 @@ int main(int argc, char** argv) {
                         double p_mtp = 1.0;
                         for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
                         chain_n = pol.chain(T, p_mtp, chain_n, cm);
+                    }
+                    if (chain_n > 0 && o.lookup_max_t > 0) {
+                        const int t = graph_fits(pol, T + chain_n);
+                        if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        chain_n = std::max(0, t - T);
                     }
                 }
                 const int T_mtp = T;
@@ -15721,7 +15834,7 @@ int main(int argc, char** argv) {
                 }
                 {
                     const int a = a_drafts;
-                    if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+                    if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
                     if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                     if (!from_sfx && !first_window)
                         for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
@@ -17154,8 +17267,12 @@ int main(int argc, char** argv) {
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 (opt-in): unset = the plain suffix drafter
+        if (o.suffix_draft > 0 || o.lookup_chain > 0)
+            if (const strata::spec::ShadowCodec sc = suffix_shadow_codec(o.pack); sc.encode != nullptr) sfx.set_shadow_codec(sc);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         policy.set_fixed_cost(strata::core::deterministic());
+        policy.set_sizes(lookup_size_mask(o));
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
@@ -17164,6 +17281,7 @@ int main(int argc, char** argv) {
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
         if (sfx_on) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
+            sfx.set_prompt_len(o.tokens.size());
             for (int64_t t : produced) sfx.append((int32_t) t);
         }
         if (o.lookup_chain > 0) {
@@ -17295,7 +17413,7 @@ int main(int argc, char** argv) {
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
-            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
