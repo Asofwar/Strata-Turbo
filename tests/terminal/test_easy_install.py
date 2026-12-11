@@ -253,11 +253,13 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 class StartStop(unittest.TestCase):
     """The desktop icon and Stop, with a stand-in server.py behind a real run-<tag>.bat (no GPU, no model)."""
 
+    VERSION = "9.9.9"
+
     def setUp(self):
         import socket
         self.tmp = Path(tempfile.mkdtemp(prefix="strata-easy-test-"))
         self.home = self.tmp / "Strata-Turbo"
-        ver = self.home / "9.9.9"
+        ver = self.home / self.VERSION
         (ver / "serve").mkdir(parents=True)
         (ver / "START-HERE.bat").write_text("@echo off\r\n", encoding="ascii")
         (ver / "serve" / "server.py").write_text(DUMMY_SERVER, encoding="utf-8")
@@ -271,7 +273,8 @@ class StartStop(unittest.TestCase):
         self.opened = self.tmp / "opened.txt"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_")}
         self.env.update({"STRATA_NO_PAUSE": "1", "STRATA_LANG": "ru", "STRATA_OPEN_URL_LOG": str(self.opened),
-                         "APPDATA": str(self.tmp / "appdata"), "TEMP": str(self.tmp), "TMP": str(self.tmp)})
+                         "APPDATA": str(self.tmp / "appdata"), "TEMP": str(self.tmp), "TMP": str(self.tmp),
+                         "STRATA_TEST_OFFLINE": "1"})   # no look for a newer release (AutoUpdate tests that)
         self.serving = None
 
     def tearDown(self):
@@ -331,6 +334,91 @@ class StartStop(unittest.TestCase):
         self.assertTrue(self.up())
         self.launcher("stop")
         self.serving.wait(timeout=30)
+
+
+# A newer release's installer, faked: it copies the installed version to 2.0.0 (as a real update unpacks and sets up
+# one) and notes the tag it was asked for. FAIL in its folder makes it fail instead.
+FAKE_INSTALLER = r"""
+$rel = Split-Path -Parent $PSCommandPath
+Set-Content -LiteralPath (Join-Path $env:STRATA_HOME 'ran.txt') -Value ('{0} {1} {2}' -f $env:STRATA_VERSION, $env:STRATA_NO_START, $env:STRATA_NO_PAUSE)
+if (Test-Path -LiteralPath (Join-Path $env:STRATA_RELEASE_DIR 'FAIL')) { exit 1 }
+Copy-Item -LiteralPath (Join-Path $env:STRATA_HOME '1.0.0') -Destination (Join-Path $env:STRATA_HOME '2.0.0') -Recurse
+exit 0
+"""
+
+
+@unittest.skipUnless(POWERSHELL, "Windows PowerShell")
+class AutoUpdate(StartStop):
+    """The icon's start updates to a newer release first (a release folder stands in for GitHub)."""
+
+    VERSION = "1.0.0"
+
+    def setUp(self):
+        super().setUp()
+        import hashlib
+        self.rel = self.tmp / "release"
+        self.rel.mkdir()
+        (self.rel / "Strata-Turbo-2.0.0-windows-cuda13.zip").write_bytes(b"")
+        fake = FAKE_INSTALLER.encode("utf-8")
+        (self.rel / "easy-install.ps1").write_bytes(fake)
+        (self.rel / "SHA256SUMS.txt").write_text("%s  easy-install.ps1\n" % hashlib.sha256(fake).hexdigest(), encoding="ascii")
+        del self.env["STRATA_TEST_OFFLINE"]
+        self.env["STRATA_RELEASE_DIR"] = str(self.rel)
+
+    def start_and_stop(self) -> str:
+        import time
+        self.serving = subprocess.Popen([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                         str(self.home / "Strata-Turbo.ps1"), "start"], env=self.env,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for _ in range(120):
+            if self.up():
+                break
+            time.sleep(0.5)
+        self.assertTrue(self.up(), "a version starts whatever the update did")
+        self.launcher("stop")
+        self.serving.wait(timeout=30)
+        return self.serving.stdout.read().decode("utf-8", errors="replace")
+
+    def test_a_newer_release_is_installed_then_started(self):
+        out = self.start_and_stop()
+        self.assertIn("Вышла новая версия Strata Turbo 2.0.0 (у вас 1.0.0)", out)
+        self.assertIn("обновлена до версии 2.0.0", out)
+        self.assertEqual((self.home / "ran.txt").read_text(encoding="utf-8").strip(), "v2.0.0 1 1",
+                         "the new installer is asked for that release, without starting it or waiting for a key")
+        self.assertTrue((self.home / "2.0.0" / "START-HERE.bat").exists())
+        self.assertFalse((self.home / "auto-update-failed.txt").exists())
+        self.assertFalse((self.home / ".update").exists(), "the downloaded installer is removed")
+
+    def test_a_failed_update_starts_the_installed_version_and_waits_a_day(self):
+        (self.rel / "FAIL").write_bytes(b"")
+        out = self.start_and_stop()
+        self.assertIn("Обновить до версии 2.0.0 не получилось, запускаю установленную версию 1.0.0", out)
+        self.assertEqual((self.home / "auto-update-failed.txt").read_text(encoding="ascii").strip(), "v2.0.0")
+        (self.home / "ran.txt").unlink()
+        out = self.start_and_stop()
+        self.assertNotIn("Вышла новая версия", out, "the same release is not tried again the same day")
+        self.assertFalse((self.home / "ran.txt").exists())
+
+    def test_an_installer_the_checksums_do_not_vouch_for_never_runs(self):
+        (self.rel / "SHA256SUMS.txt").write_text("%s  easy-install.ps1\n" % ("0" * 64), encoding="ascii")
+        out = self.start_and_stop()
+        self.assertIn("не получилось", out)
+        self.assertFalse((self.home / "ran.txt").exists())
+        self.assertFalse((self.home / "2.0.0").exists())
+
+    def test_turned_off_or_up_to_date_starts_at_once(self):
+        (self.home / "no-auto-update.txt").write_bytes(b"")
+        self.assertNotIn("Вышла новая версия", self.start_and_stop())
+        (self.home / "no-auto-update.txt").unlink()
+        self.env["STRATA_NO_AUTO_UPDATE"] = "1"
+        self.assertNotIn("Вышла новая версия", self.start_and_stop())
+        del self.env["STRATA_NO_AUTO_UPDATE"]
+        (self.rel / "Strata-Turbo-2.0.0-windows-cuda13.zip").rename(self.rel / "Strata-Turbo-1.0.0-windows-cuda13.zip")
+        self.assertNotIn("Вышла новая версия", self.start_and_stop())
+        self.assertFalse((self.home / "ran.txt").exists())
+
+    test_start_again_opens_the_chat_and_stop_ends_the_window = None
+    test_a_stale_pid_file_does_not_block_the_start = None
 
 
 if __name__ == "__main__":

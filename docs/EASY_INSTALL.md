@@ -145,7 +145,15 @@ Strata Turbo will not run on this PC: it needs an NVIDIA RTX 20 series card or n
 
 ## Updating
 
-Run `Strata-Turbo-Install.cmd` again (the same file or a new download: it always installs the newest version). If
+Strata Turbo updates itself. Each time you start it with the icon, it checks whether a newer version is out (this takes
+a few seconds, and without internet it just starts). If there is one, the window says so, downloads the new version,
+sets it up and starts it: this takes a few minutes, and the downloaded model is kept. If the update fails, the
+installed version starts as before, and the window says where the details are; the icon tries that version again the
+next day. To turn this off, create an empty file `no-auto-update.txt` in the install folder
+(`%LOCALAPPDATA%\Strata-Turbo` by default). Installs made before version 1.6.0 update themselves only after one more
+manual update (below).
+
+To update by hand, run `Strata-Turbo-Install.cmd` again (the same file or a new download: it always installs the newest version). If
 Strata Turbo is running, the installer stops it. The downloaded model stays and is not downloaded again. The new
 version gets the recommended settings. If there is no new version, the installer says the newest one is already
 downloaded and just starts Strata Turbo.
