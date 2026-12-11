@@ -51,14 +51,6 @@ class TuningCase(unittest.TestCase):
 class TestDimensionValidation(TuningCase):
     """A backend is offered only the levers its engine can actually accept."""
 
-    def test_metal_is_not_offered_nvidia_only_dimensions(self):
-        offered, excluded = tuning.validate_dimensions("metal")
-        ids = {d.id for d in offered}
-        self.assertNotIn("vram_reserve", ids)
-        self.assertNotIn("pcie_frac", ids)
-        reasons = {e["id"]: e["reason"] for e in excluded}
-        self.assertIn("vram_reserve", reasons)
-        self.assertIn("NVIDIA/AMD", reasons["vram_reserve"])
 
     def test_cuda_is_offered_the_nvidia_dimensions(self):
         offered, _ = tuning.validate_dimensions("cuda")

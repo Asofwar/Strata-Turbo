@@ -19,38 +19,27 @@ import setup  # noqa: E402
 
 class FamilyOrder(unittest.TestCase):
     def test_the_menu_order_on_nvidia(self):
-        fams = setup.menu_families(False) + list(setup.OWN_PATH_FAMILIES)
+        fams = setup.menu_families() + list(setup.OWN_PATH_FAMILIES)
         self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth", "gyro", "nvfp4", "qwen36", "ornith-abl", "cyber-tiel"])
 
     def test_the_default_stays_the_first_family(self):
-        self.assertEqual(setup.menu_families(False)[0], "qwen")
+        self.assertEqual(setup.menu_families()[0], "qwen")
         self.assertIn("GSQ-RCO", setup.FAMILIES["qwen"]["by"])
-
-    def test_nvfp4_is_not_listed_on_amd_and_intel(self):
-        fams = setup.menu_families(True)
-        self.assertNotIn("nvfp4", fams)
-        self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth", "gyro"])
-        self.assertIn("nvfp4", setup.FAMILIES)             # --family nvfp4 still exists, and says why not
-
-    def test_the_unsloth_line_names_the_alternative_on_amd_and_intel(self):
-        self.assertIn("UD-IQ4_XS", setup.family_menu_note("unsloth", True, None))
-        self.assertEqual(setup.family_menu_note("unsloth", False, {"arch": 86}), "")
-        self.assertEqual(setup.family_menu_note("coder", True, None), "")
 
 
 class Nvfp4Note(unittest.TestCase):
     def test_rtx_50_has_native_fp4(self):
-        line = setup.family_menu_note("nvfp4", False, {"arch": 120, "name": "RTX 5070"})
+        line = setup.family_menu_note("nvfp4", {"arch": 120, "name": "RTX 5070"})
         self.assertIn("native FP4 on this card", line)
 
     def test_older_rtx_runs_but_is_slower_than_ud_iq4_xs(self):
         for arch in (75, 86, 89):
-            line = setup.family_menu_note("nvfp4", False, {"arch": arch})
+            line = setup.family_menu_note("nvfp4", {"arch": arch})
             self.assertIn("runs, but UD-IQ4_XS is faster on this card", line, arch)
             self.assertNotIn("native FP4", line)
 
     def test_an_avx2_cpu_is_told_its_rows_but_not_refused(self):      # #2347
-        line = setup.family_menu_note("nvfp4", False, {"arch": 120}, avx2=True, avx512=False)
+        line = setup.family_menu_note("nvfp4", {"arch": 120}, avx2=True, avx512=False)
         self.assertIn("no AVX-512", line)
         self.assertIn("AVX2", line)
         self.assertIn("native FP4 on this card", line)               # the card part is unchanged
@@ -59,12 +48,12 @@ class Nvfp4Note(unittest.TestCase):
     def test_an_avx512_cpu_and_a_cpu_without_avx2_get_no_cpu_note(self):
         self.assertEqual(setup.nvfp4_cpu_note(True, True), "")
         self.assertEqual(setup.nvfp4_cpu_note(False, False), "")     # the older-CPU build says its own piece
-        line512 = setup.family_menu_note("nvfp4", False, {"arch": 120})
+        line512 = setup.family_menu_note("nvfp4", {"arch": 120})
         self.assertNotIn("AVX", line512)
-        self.assertEqual(line512, setup.family_menu_note("nvfp4", False, {"arch": 120}, avx2=True, avx512=True))
+        self.assertEqual(line512, setup.family_menu_note("nvfp4", {"arch": 120}, avx2=True, avx512=True))
 
     def test_the_line_gives_the_download_and_the_ram_need(self):
-        line = setup.family_menu_note("nvfp4", False, {"arch": 120})
+        line = setup.family_menu_note("nvfp4", {"arch": 120})
         d = setup.MODELS["NVFP4"]
         self.assertIn(f"{d['download_gb']:.0f} GB download", line)
         self.assertIn(f"~{d['ram_gb']} GB of RAM", line)
@@ -127,26 +116,25 @@ class UnslothDefaultEnv(unittest.TestCase):
 
     def test_q5_and_q6_turn_the_k_quant_prompt_kernels_on_q4_does_not(self):
         f = setup.unsloth_default_env
-        self.assertEqual(f("unsloth", "UD-Q5_K_XL", False, False)["STRATA_MMQ_KQ"], "1")
-        self.assertEqual(f("unsloth", "UD-Q6_K_XL", True, True)["STRATA_MMQ_KQ"], "1")
+        self.assertEqual(f("unsloth", "UD-Q5_K_XL", False)["STRATA_MMQ_KQ"], "1")
+        self.assertEqual(f("unsloth", "UD-Q6_K_XL", True)["STRATA_MMQ_KQ"], "1")
         for m in ("UD-Q4_K_XL", "UD-IQ4_XS", "Q8_0"):
-            self.assertNotIn("STRATA_MMQ_KQ", f("unsloth", m, False, False), m)
+            self.assertNotIn("STRATA_MMQ_KQ", f("unsloth", m, False), m)
 
     def test_hc_q8_on_cuda_for_the_ud_files_only(self):
         f = setup.unsloth_default_env
         for m in ("UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL"):
-            self.assertEqual(f("unsloth", m, False, True)["STRATA_HC_Q8"], "1", m)
-            self.assertNotIn("STRATA_HC_Q8", f("unsloth", m, True, True), m)          # not on AMD
-        self.assertNotIn("STRATA_HC_Q8", f("unsloth", "Q8_0", False, True))
+            self.assertEqual(f("unsloth", m, True)["STRATA_HC_Q8"], "1", m)
+        self.assertNotIn("STRATA_HC_Q8", f("unsloth", "Q8_0", True))
 
     def test_tail_skip_off_only_when_every_expert_is_in_ram(self):
         f = setup.unsloth_default_env
-        self.assertEqual(f("unsloth", "UD-Q4_K_XL", False, False)["STRATA_ROUTE_TAIL_SKIP"], "0")
-        self.assertNotIn("STRATA_ROUTE_TAIL_SKIP", f("unsloth", "UD-Q4_K_XL", False, True))   # budget mode keeps the skip
+        self.assertEqual(f("unsloth", "UD-Q4_K_XL", False)["STRATA_ROUTE_TAIL_SKIP"], "0")
+        self.assertNotIn("STRATA_ROUTE_TAIL_SKIP", f("unsloth", "UD-Q4_K_XL", True))   # budget mode keeps the skip
 
     def test_other_families_are_untouched(self):
         for fam, m in (("qwen", "IQ3_S"), ("swift", "Q2_0"), ("coder", "IQ1_M"), ("nvfp4", "NVFP4")):
-            self.assertEqual(setup.unsloth_default_env(fam, m, False, False), {}, fam)
+            self.assertEqual(setup.unsloth_default_env(fam, m, False), {}, fam)
 
 
 class EnginePlaceholders(unittest.TestCase):

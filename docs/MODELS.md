@@ -2,8 +2,7 @@
 
 Strata's main model is [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), in several **sizes**
 (the same model, compressed more or less) and several **versions** (the original, a coding version, a fine-tune, other
-makers' compressions). It also runs a smaller model, [Qwen3.6-35B-A3B](#qwen36-35b-a3b). The desktop app, the Terminal
-(`strata launch`) and the installer recommend one for your PC; this page explains the choice. Back to the
+makers' compressions). It also runs a smaller model, [Qwen3.6-35B-A3B](#qwen36-35b-a3b). The installer recommends one for your PC; this page explains the choice. Back to the
 [README](../README.md).
 
 > **On this page:** [Pick by memory](#pick-by-memory) · [Speed](#how-fast-is-each-size) · [The sizes](#the-sizes) ·
@@ -13,7 +12,7 @@ makers' compressions). It also runs a smaller model, [Qwen3.6-35B-A3B](#qwen36-3
 ## Pick by memory
 
 The tiers count RAM and VRAM (the graphics card's memory) together, the same as the [README](../README.md#the-other-sizes).
-`strata launch`, setup and the install tool of the MCP server pre-select by them; the desktop app does from 0.2.1. Every
+Setup and the install tool of the MCP server pre-select by them. Every
 other size stays a choice. A PC with a card of 12 GB and 32 GB of RAM is in the 40 GB tier (32 + 12 = 44).
 
 | Your memory (RAM + VRAM) | Pre-selected | Notes |
@@ -62,12 +61,11 @@ from before 0.1.40; Q2_0 is above setup's RAM estimate for 47 GB and was install
 
 A card with more VRAM is faster, because more of the model fits on the GPU. For an RTX 3090 (24 GB) the
 [details](DETAILS.md#other-gpus-estimated) give an estimate, not a measurement. All measurements, long-context numbers
-and estimates for other cards are in the [details](DETAILS.md#speed-measured). The AMD measurements per card (RX 9070 XT,
-Radeon AI PRO R9700, RX 7800 XT, RX 9060 XT, RX 6900 XT) are in [AMD_HIP.md](AMD_HIP.md#rdna4-gfx1201).
+and estimates for other cards are in the [details](DETAILS.md#speed-measured).
 
 Every PC is different: `START-HERE.bat --calibrate` measures a few engine settings on yours and keeps the fastest
-(about 15-30 minutes, longer on a slow card; on the PC above it made the Coder 7% faster; NVIDIA cards for now).
-`strata launch` and the app have their own tuning step (quick: about 20 minutes). Measured Strata on your own
+(about 15-30 minutes, longer on a slow card; on the PC above it made the Coder 7% faster).
+Measured Strata on your own
 PC? See [Community benchmark results](COMMUNITY_BENCHMARKS.md) for a report template and how to share your results
 in a pull request.
 
@@ -105,12 +103,7 @@ Coder. With a small card most experts then come from the SSD and it is much slow
 **Pictures.** The versions in setup's menu read pictures, and pictures are on by default wherever a model can
 read them. The picture reader runs on the CPU when the graphics card has less than 24 GB (a few seconds per
 picture, nothing taken from the card) and on the graphics card from 24 GB (about 1-1.4 GB of VRAM; 0.1-0.5 s per
-picture). The rule is the same on NVIDIA and AMD cards. `--vision off` (or "No" in the app and in `strata launch`) turns
-pictures off; `--vision cpu` or `--vision gpu` picks the reader. On AMD, `strata-vision-hip` is the card's reader; if it
-cannot start, Strata uses the CPU reader by itself ([AMD_HIP.md](AMD_HIP.md)). The Mac reads pictures on its GPU
-([MAC.md](MAC.md)). On an Intel Arc the rule is the same, with two differences: an Arc of 24 GB or more keeps the
-CPU reader unless you ask for `--vision gpu` (the Intel GPU reader has only run on an 8 GB A750), and a Battlemage card (B580, B70)
-has pictures off until you pass `--vision yes` ([INTEL.md](INTEL.md#pictures-on-an-arc-2026-10-19-branch-f-021-arcvis)). More: [Images](DETAILS.md#images-vision).
+picture). `--vision no` turns pictures off; `--vision cpu` or `--vision gpu` picks the reader. More: [Images](DETAILS.md#images-vision).
 
 ### Qwen3.8-Flash-Next
 
@@ -271,10 +264,7 @@ START-HERE.bat --setup --family cyber-tiel
 
 ## Adding or switching models
 
-- **In the app:** the Models page lists every model with its size and whether it fits your computer; pick one and press
-  the install button.
-- **In the Terminal:** `strata launch` has a Model step with the same list (and "Use model files I already have").
-  `strata models list` shows what is installed; `strata models import <folder or .gguf> --plan` shows what a set of files
+- **In the Terminal:** `strata models list` shows what is installed; `strata models import <folder or .gguf> --plan` shows what a set of files
   you already have would be, without changing anything.
 - **With the installer:** `SETUP.bat` (the same as `START-HERE.bat --setup`; on Linux `./setup.sh --setup`) adds another
   model any time.

@@ -166,9 +166,6 @@ class Policy(unittest.TestCase):
                 self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "unload")
                 svc.engine = FakeEngine(elastic=True)
                 self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "shrink")
-                gen.cfg["uma"] = True
-                self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "keep")
-                gen.cfg["uma"] = False
                 gen.policy = "unload"
                 self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "unload")
                 svc.engine.up = False                   # nothing loaded: nothing to give back

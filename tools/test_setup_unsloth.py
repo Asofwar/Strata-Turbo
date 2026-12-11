@@ -180,7 +180,6 @@ class Base(unittest.TestCase):
             mock.patch.object(setup, "data_folder", lambda d, *a, **k: (self.t / "data", [])),
             mock.patch.object(setup, "installed_configs", lambda: []),
             mock.patch.object(setup, "gpus", lambda: found),
-            mock.patch.object(setup, "amd_gpus", lambda *a: list(amd)),
             mock.patch.object(setup, "ram_gb", lambda: ram),
             mock.patch.object(setup, "cpu_info", lambda: ("Test CPU", True, True)),
             mock.patch.object(setup, "cpu_cores", lambda: None),   # #642: not a hybrid CPU
@@ -273,15 +272,6 @@ class Main(Base):
         self.assertIn("--model UD-IQ4_XS --yes", out)       # the way to insist (0.1.39: the family's default size)
         self.assertEqual(self.downloads, [])
 
-    def test_amd_is_not_asked(self):
-        """#429 is closed by MODEL-UPDATE Phase 2: UD-Q4_K_XL ran on an R9700 (quality yardstick, decode and prompt
-        numbers in docs/QUANTS.md), so AMD is no longer asked before the download."""
-        r9700 = [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.9, "arch": "gfx1201",
-                  "driver": "amdgpu"}]
-        with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"),                 mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"):
-            code, out, cfg = self.main(["--context", "8192", "--backend", "hip", "--vision", "no"], amd=r9700)
-        self.assertNotIn("has not been run on AMD cards yet", out)
-        self.assertIn("RAM budget: 40 GiB of UD-Q4_K_XL's experts", out)
 
     def test_resumed_download_needs_room_for_the_rest_only(self):
         """#425: the disk check counts the finished shards and .part files already there (sizes scaled down: a
@@ -558,36 +548,6 @@ class IQ4XS(Base):
         self.assertEqual(code, 1)
         self.assertIn("needs engine 0.1.38 or newer; this one is 0.1.37", out)
         self.assertEqual(self.downloads, [])
-
-    def test_amd_is_not_asked(self):
-        r9700 = [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.9, "arch": "gfx1201",
-                  "driver": "amdgpu"}]
-        with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"), \
-                mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"):  # Linux compiles it
-            code, out, cfg = self.main(["--context", "8192", "--backend", "hip"], version="0.1.38", amd=r9700, m=X)
-        self.assertNotIn("has not been run on AMD cards yet", out)
-        self.assertIn("RAM budget: 40 GiB of UD-IQ4_XS's experts", out)
-
-
-class StrixHaloCache(Base):
-    """#1715: on a unified-memory APU the expert cache and the RAM budget are the same RAM: setup writes a cache size
-    that leaves the OS room, not `--expert-cache auto` (it OOM-killed a 128 GB Strix Halo with the desktop open)."""
-
-    HALO = [{"index": 0, "name": "AMD Radeon 8060S", "vram_gb": 2.0, "arch": "gfx1151", "driver": "amdgpu",
-             "uma": True, "dedicated_gb": 2.0, "shared_gb": 112.0}]
-
-    def run_halo(self, ram, argv=("--context", "8192"), amd=None):
-        with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"),                 mock.patch.object(setup, "WIN", False),                 mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"):
-            return self.main([*argv, "--backend", "hip"], version="0.1.41", amd=self.HALO if amd is None else amd,
-                             ram=ram, m="UD-IQ4_XS")
-
-
-    def test_a_discrete_card_keeps_auto(self):
-        r9700 = [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.9, "arch": "gfx1201",
-                  "driver": "amdgpu"}]
-        code, out, cfg = self.run_halo(124.0, amd=r9700)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(cfg["args"][cfg["args"].index("--expert-cache") + 1], "auto")
 
 
 class LayerSplit(unittest.TestCase):
