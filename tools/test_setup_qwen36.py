@@ -47,7 +47,6 @@ def run(fn, *a, **kw):
 class Qwen36Entries(unittest.TestCase):
     def test_pinned_and_hashed(self):
         fam = setup.OWN_PATH_FAMILIES["qwen36"]
-        self.assertIs(setup.PREVIEW_FAMILIES, setup.OWN_PATH_FAMILIES)   # the earlier name still works
         self.assertEqual(setup.HF_REVISIONS[REPO], "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d")
         for key in ("hf", "mmproj_hf"):
             self.assertRegex(fam[key], SHA)

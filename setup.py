@@ -725,7 +725,6 @@ OWN_PATH_FAMILIES.update({
                    "sha256": CYBER_TIEL_FILES, "pack_args": ["--compat-bf16"], "profile": "expert-profile-qwen36.bin",
                    "kv_bytes_per_token": PACK_KV_BYTES_PER_TOKEN, "spec": 4, "tuned": PACK_TUNED},
 })
-PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
@@ -1710,7 +1709,7 @@ def choose_gpus(a, found) -> list:
     can = together_ok(found)
     if not can:
         return [single[0]["index"]]
-    # the owner's rule (strata_control/gpu_fit.py, shared with the app and `strata launch`): the model goes on the LARGEST card + RAM first;
+    # the owner's rule (strata_control/gpu_fit.py): the model goes on the LARGEST card + RAM first;
     # the second card is offered as a layer split and recommended only when the model does not fit one card (with RAM) or would be too tight
     from strata_control import gpu_fit
     mem = None
@@ -1719,7 +1718,6 @@ def choose_gpus(a, found) -> list:
         mem = float(d["ram_gb"]) if d.get("mem_total") else float(d.get("arena_gb") or d["ram_gb"]) + 1.0
     cards = [{"index": g["index"], "name": g["name"], "vram_gb": g["vram_gb"], "usable": gpu_problem(g) is None} for g in found]
     res = gpu_fit.options(mem if mem is not None else 0.0, ram_gb(), cards)
-    by_key = {o["key"]: o for o in res["options"]}
     say()
     say("  Strata first tries the model on your largest GPU plus the PC's memory; a second GPU is offered as a layer split")
     say("  (each card holds the experts of its own layers: more room, prompts read about 20% faster; details: docs/MULTI_GPU.md).")
@@ -7366,50 +7364,6 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     return start(cfg_path, port)
 
 
-def preview_family(a) -> int:
-    """--family qwen36: a family setup knows but the engine does not run yet (PREVIEW_FAMILIES).  Downloads the chosen
-    size (pinned revision, size and SHA-256 checked) and, with --vision, the image encoder - and says plainly that
-    Strata cannot start it yet.  Nothing is configured: no engine, no pack, no start script."""
-    fam = PREVIEW_FAMILIES[a.family]
-    names = list(fam["models"])
-    say()
-    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
-    warn(f"this Strata version does not run {fam['title']} yet (support is in development): setup downloads its "
-         "files, and the engine refuses them with a message until a version that runs it")
-    if a.model and a.model not in names:
-        fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
-    ram = ram_gb()
-    for i, m in enumerate(names, 1):
-        d = fam["models"][m]
-        size = fam["sha256"][fam["file"].format(q=m)][0]
-        fit = "" if ram >= d["ram_gb"] else f"   <- needs {d['ram_gb']} GB RAM, you have {ram:.0f}"
-        say(f"  {i}) {m:10s} {d['about']}; download {size / 1e9:.1f} GB{fit}")
-    if a.check:
-        return 0
-    model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)], "1", a.yes)) - 1]
-    say(f"  Its license: {fam['license']}")
-    want = [fam["file"].format(q=model)]
-    if a.vision in ("yes", "gpu", "cpu"):
-        want.append(fam["mmproj"])
-    folder = Path(a.models_dir) / (fam["tag"] + model)
-    files = [folder / w for w in want]
-    left = sum(fam["sha256"][f.name][0] - (f.with_name(f.name + ".part").stat().st_size
-                                           if f.with_name(f.name + ".part").is_file() else 0)
-               for f in files if not (f.exists() and done(f))) / 1e9
-    if left and free_gb(folder) < left + 1:
-        fail(f"not enough free disk space in {folder}: need ~{left + 1:.0f} GB", "use --models-dir on a bigger drive")
-    step(5, f"downloading {fam['title']} {model}")
-    for f in files:
-        url = (fam["mmproj_hf"] if f.name == fam["mmproj"] else fam["hf"]) + f.name
-        download(url, f, "vision encoder" if f.name == fam["mmproj"] else None)
-        verify_sha256(f, *fam["sha256"][f.name])
-    ok(f"{fam['title']} {model}: {folder}")
-    say()
-    say(f"{fam['title']} is downloaded, but this Strata version cannot run it yet (its engine path is in "
-        "development); nothing was configured. Run setup again without --family qwen36 to install a model it runs.")
-    return 0
-
-
 def mac_vision(asked, model: str, ram: float) -> str:
     """The picture setting of a Mac's setup: "gpu", "cpu" or "none".  Pictures are on wherever the model can read them (owner rule
     2026-10-18) and the reader follows strata_control/vision_reader.py: on a Mac, the GPU (Metal) reader, because the memory is shared
@@ -7609,10 +7563,10 @@ def main() -> int:
     if sys.platform == "darwin" and not CONTROL:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) goes on below
         return mac_setup(sys.argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(OWN_PATH_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md)")
-    ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
+    ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in OWN_PATH_FAMILIES.values()
                                                                        for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
@@ -7749,8 +7703,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in PREVIEW_FAMILIES.items()
+    if a.model and a.model not in MODELS and a.family not in OWN_PATH_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in OWN_PATH_FAMILIES.items()
                                                               if a.model in d["models"]))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
