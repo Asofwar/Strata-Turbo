@@ -19,7 +19,6 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.dsml import DsmlOutputParser  # noqa: E402
 from serve.frontend import OutputParser  # noqa: E402
 
 
@@ -229,8 +228,13 @@ add("dsml-cut-call", dsml(("read", [("path", "a.txt", True)]))[:60], finish="len
     parser="dsml", source="a DSML call cut by the token limit is no call (its text is the translator's, not checked)")
 
 
+# Strata Turbo has no DeepSeek parser (serve/dsml.py): its specimens are left out
+for _name in [k for k, v in CORPUS.items() if v["parser"] == "dsml"]:
+    del CORPUS[_name]
+
+
 def run(spec, pieces, stream_tools):
-    cls = DsmlOutputParser if spec["parser"] == "dsml" else OutputParser
+    cls = OutputParser
     p = cls(thinking=spec["thinking"], tools=spec["tools"], stream_tools=stream_tools, recover=spec["recover"],
             declared_only=True)
     evs = []
