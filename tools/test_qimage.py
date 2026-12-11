@@ -72,18 +72,16 @@ class Choices(unittest.TestCase):
 
     def test_setup_recommends_never_forces(self):
         ns = argparse.Namespace(image_backend=None, image_quant=None)
-        self.assertEqual(quiet(setup.image_backend_choice, ns, {"vram_gb": 12.0, "arch": 86}, False)[:2],
+        self.assertEqual(quiet(setup.image_backend_choice, ns, {"vram_gb": 12.0, "arch": 86})[:2],
                          ("cuda", "Q6_K"))
-        self.assertEqual(quiet(setup.image_backend_choice, ns, {"vram_gb": 32.3, "uma": True, "arch": "gfx1103"},
-                               True)[:2], ("vulkan", "Q8_0"))
         ns.image_quant = "Q8_0"                      # more than recommended: kept, with a warning
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            r = setup.image_backend_choice(ns, {"vram_gb": 8.0, "arch": 86}, False)
+            r = setup.image_backend_choice(ns, {"vram_gb": 8.0, "arch": 86})
         self.assertEqual(r[:2], ("cuda", "Q8_0"))
         self.assertIn("recommends Q4_K_M", out.getvalue())
         ns.image_quant, ns.image_backend = None, "cpu"
-        self.assertEqual(quiet(setup.image_backend_choice, ns, {"vram_gb": 24.0}, False)[:2], ("cpu", "Q4_K_M"))
+        self.assertEqual(quiet(setup.image_backend_choice, ns, {"vram_gb": 24.0})[:2], ("cpu", "Q4_K_M"))
 
 
 class Build(unittest.TestCase):

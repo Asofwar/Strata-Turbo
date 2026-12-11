@@ -66,8 +66,8 @@ packaged-ROCm numbers, 32K-128K ahead). † not measured again: 0.1.14.
 Output speed depends on the text as well: speculative decoding runs faster when more of the drafted tokens are
 accepted, so a different answer to the same prompt moves it by several percent. Run back to back on the 4K prompt,
 0.1.14 writes 88.5 tokens/s and 0.1.12 85.7. The numbers before 0.1.13 (prompts about half as fast):
-[`bench/results/2026-09-24-final`](../bench/results/2026-09-24-final/matrix.md); these:
-[`bench/results/2026-09-28-speed-0114`](../bench/results/2026-09-28-speed-0114/README.md).
+`bench/results/2026-09-24-final`; these:
+`bench/results/2026-09-28-speed-0114`.
 
 IQ3_XXS and IQ3_S at 262K are not measured: with their 43 / 50 GB of experts, a 260K-token context brings a 64 GB PC
 to its memory limit by setup's estimate (the experts + the context's KV cache + 24 GB), so setup recommends up to 128K
@@ -93,7 +93,7 @@ Under WSL2 the driver caps what `cudaHostAlloc` may pin at about 1 GiB, so the K
 **4-bit KV cache (engine 0.1.8, optional):** `START-HERE.bat --setup` asks above 8K context (or pass `--kv q4_0`). It
 halves the KV cache's memory with a Hadamard rotation before 4-bit rounding (PR #21), about 4% faster at 128K, but it
 is measurably less precise on long documents (perplexity +8-12%; needle tests still pass). 8-bit stays the default.
-Details: [`bench/results/2026-09-27-kv-q4`](../bench/results/2026-09-27-kv-q4/README.md).
+Details: `bench/results/2026-09-27-kv-q4`.
 
 **Hybrid K8V4 KV cache (engine 0.1.25, optional, PR #120):** `--kv k8v4` (`START-HERE.bat --setup --kv k8v4`) keeps
 the keys at 8 bits and stores the values as rotated 4-bit: 23% less KV memory than 8-bit, so more experts fit in
@@ -233,14 +233,14 @@ other ~18 GB), a 32 GB PC with a 12-16 GB GPU the Coder; IQ3_XXS on a 32 GB PC s
   (`STRATA_ADAPT_PICK_INLINE=1`, one round per window); `STRATA_ADAPT_ASYNC_BATCH=N` posts at most N copies per tick (default 0
   = all; 16 measured slower). Every K/V grow and the `VRAM` command land the round in flight first. RTX 3090 + Ryzen 5 5600X,
   cold prompts: x1.07-1.11 decode, 12 of 12 prompts faster
-  ([report](../bench/results/2026-10-11-community-rtx3090-5600x-arena-async/README.md)).
+  (report).
 - **Pin by need** (`STRATA_PIN_BY_NEED=1`, opt-in, the arena on one GPU): Windows page-locks about half the RAM at most (the
   WDDM shared budget), so the arena registers its first ~30 GiB and the layers past it get no PCIe share. With the variable
   every blob gets a page-aligned stride (+0.15 % RAM) and the expert profile's non-GPU-resident experts are registered by rank
   instead, up to `STRATA_ARENA_PIN_GIB` (29 by default on Windows). `STRATA_PCIE_MIN1=1` sends one miss over PCIe as soon as a
   layer has two (the share otherwise rounds to 0 at 1-2 misses). RTX 3090 + Ryzen 5 5600X: prompt read +5-7 % at 56K-117K
   tokens; decode level alone, +2-3 % with `--adapt-async 1` and `--pcie-frac 0.6`
-  ([report](../bench/results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md)).
+  (report).
 - **Pinned-memory headroom** (Windows CUDA, on by default; `STRATA_PIN_RESERVE_MIB=N`, `0` = off, sets it on any OS): the arena registers
   slice by slice until the driver refuses one, and on a 64 GB PC that left no page-locked memory at all for the few small buffers the
   engine allocates after it (the verify window's staging: `verify: mapped staging allocation failed`, exit 1, on Swift 1.5 IQ2_XS). The
@@ -284,7 +284,7 @@ are left alone. Unset or `0` keeps the previous behavior. On one 32 GB Windows 1
 and a Thunderbolt RTX 3090, IQ2_XS with `--mmap-experts --layer-split 12 --trim-stage-weights` raised median available
 RAM from 0.51 to 12.19 GiB across 1K/4K/16K prompt trials, with 3.7-4.4% lower prefill throughput. It did not reduce
 committed memory or physical SSD reads. This is a working-set hint, not an unmap or a guarantee that the OS drops
-its file cache. See the [configuration, measurements and limits](../bench/results/2026-10-04-windows-mapped-release/README.md).
+its file cache. See the configuration, measurements and limits.
 
 **Low-RAM mode without `experts.bin` (engine 0.1.31):** for the native packs (IQ2_XS, IQ3_XXS, IQ3_S, the Coder, Swift,
 Q2_0 packed by `tools/iq_pack.py`; not the canonical Q2_0 pack setup makes for AVX-512 CPUs) the mapped mode no longer
@@ -420,7 +420,7 @@ move on a Threadripper PRO 3975WX + R9700 (14.5 ms, +0.4%, 5 pairs); no case rea
 - Draft layer: `--lookup-chain-min M` (the shortest context match `--lookup-chain` extends, default 3),
   `--mtp-hnorm stream` (one norm per stream, as llama.cpp's MTP graph) and `--mtp-draft-vocab FILE` (a token subset
   of your own instead of `<mtp>/draft_vocab.bin`).
-- Elsewhere: HIP `STRATA_DENSE_MMQ=1` and `STRATA_HIP_ADAPT_KERNEL_COPY=1` in [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration);
+- Elsewhere: HIP `STRATA_DENSE_MMQ=1` and `STRATA_HIP_ADAPT_KERNEL_COPY=1` in AMD_HIP.md;
   `STRATA_KEEP_EMPTY_TURNS=1` and `STRATA_TOPK_STREAM=0` in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 
@@ -493,7 +493,7 @@ whole chunk at once; unpinned experts are copied by helper threads. Measured on 
 32K-token prompt: Q2_0 572 -> 1,290 tokens/s, IQ3_S 383 -> 1,208. Through the server (Q2_0, 128K context): 999 tokens
 353 -> 438 tokens/s, 6,927 tokens 529 -> 1,077, 28,584 tokens 584 -> 1,249. Output speed is unchanged. Needles 5/5
 (1K-262K). Details and the quality check:
-[`bench/results/2026-09-28-prefill-speed`](../bench/results/2026-09-28-prefill-speed/README.md). Existing installs
+`bench/results/2026-09-28-prefill-speed`. Existing installs
 switch to `--prefill auto` the next time START-HERE / setup.sh starts them. The raw numbers:
 [`bench/results/`](../bench/results/). The [paper](paper/Strata-Paper.pdf) explains every number.
 
@@ -585,7 +585,7 @@ Everything else is installed for you the first time.
 
 | | |
 | --- | --- |
-| GPU | NVIDIA **RTX 20, 30, 40 or 50 series**, **12 GB VRAM or more** (8 GB runs, slowly). Measured on an RTX 5070 and an RTX 3090; RTX 20 (Turing, since 0.1.27) was tested by a contributor on an RTX 2070. Or AMD **Radeon RX 7900 XT / XTX, RX 7800 XT / 7700 XT, RX 9060 XT, RX 9070 / 9070 XT, Radeon AI PRO R9700, RX 6800 / 6900 series**: [AMD_HIP.md](AMD_HIP.md). |
+| GPU | NVIDIA **RTX 20, 30, 40 or 50 series**, **12 GB VRAM or more** (8 GB runs, slowly). Measured on an RTX 5070 and an RTX 3090; RTX 20 (Turing, since 0.1.27) was tested by a contributor on an RTX 2070. Or AMD **Radeon RX 7900 XT / XTX, RX 7800 XT / 7700 XT, RX 9060 XT, RX 9070 / 9070 XT, Radeon AI PRO R9700, RX 6800 / 6900 series**: AMD_HIP.md. |
 | RAM | **64 GB** recommended (see the table above). |
 | CPU | x86-64 with AVX2 (any Intel/AMD desktop CPU from the last ~8 years). AVX-512 (Ryzen 7000/9000) is a bit faster. Older CPUs without AVX2 are experimental and slow: [Older CPUs](INSTALL.md#older-cpus-experimental). |
 | Disk | ~70-80 GB free for the model, ~6 GB for the MTP layer (+1 GB with images). **Q2_0 on an AVX-512 CPU** also writes a one-time ~40 GB pack for the fast CPU kernel (34 GB of experts in its layout, plus the dense weights). An NVMe SSD is strongly recommended. |
@@ -1922,7 +1922,7 @@ cards; a Mac reads on its GPU (Metal) whatever its memory. You can switch pictur
 (`--vision gpu` or `--vision cpu`). The setup downloads the encoder and puts a small helper (`strata-vision`, from llama.cpp's
 `mtmd` library) beside the engine; it adds it to your start script. Nothing else changes. Where a reader is missing, pictures
 stay off and the screen says so: the Intel Arc engine has none yet. On AMD the card's reader is `strata-vision-hip`, a second program in the engine package; if it cannot start, the server
-starts the CPU reader by itself and prints one line ([AMD_HIP.md](AMD_HIP.md)).
+starts the CPU reader by itself and prints one line (AMD_HIP.md).
 
 | Encoder on | Time per picture | Cost |
 | --- | --- | --- |
@@ -2319,7 +2319,7 @@ the pairs in which the switched arm won). They are here so you can try them on y
   On HIP, gfx1100-gfx1102, gfx1150 and gfx1151 use 16-token WMMA chunks with FP16 operands and a fused output norm; other cards and short
   chunks keep the existing path. It changes rounding too (first-token KL against the default 0.006-0.007 on average, the same top
   token in 12 of 12 prompts); on a Radeon 8060S (gfx1151) the layer's recurrence is 1.6x faster and a 4K-128K prompt after a warm-up prompt 1.4-2.1%; see
-  [the HIP conditions and numerical checks](AMD_HIP.md#opt-in-chunked-prompt-gdn-on-gfx11).
+  the HIP conditions and numerical checks.
 - **`STRATA_GDN_CHUNKED=1` on a card with 64 to 127 SMs: a wide scan in one wave.** The 128-block scan takes two waves
   there. `gdn_chunk_scan_wide_kernel` takes 32 value columns a block instead of 16, so 64 blocks run in one wave. It does
   the same products in the same order, so it gives the same bits as the 128-block scan (`gdn_rec_parity` checks this
@@ -2392,7 +2392,7 @@ the pairs in which the switched arm won). They are here so you can try them on y
   with the verifier spinning for its signal (#1975). The warm-up runs and synchronizes one no-op host callback before
   constructing the pool; swap selection, per-layer callbacks and residency updates stay unchanged. On an RTX 5090 /
   Ryzen 9 9950X, a paired 4K three-prompt test averaged 142.82 -> 207.75 tok/s. Other GPUs and drivers remain untested;
-  see the [reproducer, settings and limitations](../bench/results/2026-10-11-rtx-5090-callback-affinity/README.md).
+  see the reproducer, settings and limitations.
 - **`STRATA_ADAPT_SIGNAL=host`: the overlap's per-layer "landed" signal as a host function** (the 0.1.43 way). From 0.1.43.1 the default is a
   4-byte stream-ordered copy into pinned memory, which needs no driver callback thread: on a 20-core desktop (RTX 3060) the host
   functions still cost ~7 ms per window with the thread started early, because the pool's workers occupy every other CPU.
@@ -3265,7 +3265,7 @@ Tried, no gain, removed:
   but each 1,024-row slice of the activations was four launches (~196,000 at 200K instead of ~6,000 cuBLAS calls), the
   host fell behind by 1-2 ms in every layer and the gaps grew by as much (3.04 s; GPU window 48.57 s). KL 1.6x the
   run-to-run level (0.0159-0.0170 over all positions, 200K perplexity 9.40). Removed from CUDA; the HIP switch is
-  unchanged ([AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration)).
+  unchanged (AMD_HIP.md).
 - **`-DSTRATA_MMQ_TAB=ON` with `STRATA_MMQ_DIRECT=1`** (resident experts read in place,
   [above](#more-opt-in-switches-measured-for-0141-all-off-unless-you-set-them)), which needed two build fixes to run
   here (MSVC keeps `__restrict__` in a function's type; the switch knew only Flash-Next's expert widths). With

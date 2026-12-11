@@ -19,9 +19,7 @@ one card and IQ3_XXS on another both loaded (33 s and 59 s with the files cached
 (about 60 tokens/s each), the Monitor listed both, and unloading one left the other answering. This was run with the AMD build only;
 the same app code drives NVIDIA cards, but we have not run two models on two NVIDIA cards.
 
-**One make of card per engine.** An engine drives one make of card (NVIDIA, AMD or Intel). The app, `strata launch` and setup
-offer only the cards the engine can drive, never split a model across two makes, say in one plain line when the other make has
-the bigger card, and say that two models at once on two makes is not supported.
+**NVIDIA only.** Strata Turbo's engine drives NVIDIA cards; setup offers only those.
 
 ## Using it
 
@@ -41,7 +39,7 @@ Strata can use it:
 Which GPUs? [1]:
 ```
 
-**Which cards a model uses (one rule, in setup, `strata launch` and the app).** Strata first tries the model on your
+**Which cards a model uses (one rule, in setup).** Strata first tries the model on your
 **largest** card plus the computer's memory, the normal hybrid mode, and recommends that when it fits (with some RAM to
 spare). Only when it does not fit one card, or would be too tight, the layer split over the two largest cards is
 recommended instead. Every option is listed with plain numbers (what the model needs and what the cards and RAM give;
@@ -68,8 +66,7 @@ each extra card of a split costs an estimated 2 GB of its own buffers.
 - a card with less than 8 GB of VRAM, together with others (each card holds a copy of the dense weights and its
   own prompt buffers) - unless you name it with `--gpus`: then setup says the risk and asks (`--yes` with the named
   cards goes ahead);
-- Intel GPUs, and a mix of NVIDIA and AMD cards. (AMD cards share a model among themselves: `./setup.sh --backend
-  hip --gpus 1,0`, see [AMD_HIP.md](AMD_HIP.md).)
+- AMD and Intel GPUs.
 
 Or edit an existing config (`strata-*.json`), then restart:
 

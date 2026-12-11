@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a></p>
+<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
 
 <h3 align="center">Coding agents with 262K context on one 16 GB graphics card</h3>
 
@@ -67,8 +67,7 @@ curl -fsSL https://github.com/Asofwar/Strata-Turbo/releases/latest/download/inst
 **Let your coding assistant do it:** paste
 `Set up Strata on this PC for me: https://github.com/Asofwar/Strata-Turbo - follow docs/AI_SETUP.md in that repository.`
 
-Start it again with `START-HERE.bat`; update by running the one-liner again (or `UPDATE.bat` in a clone). Don't use
-`strata update`: the fork publishes no signed feed. Every option, other hardware and where files go:
+Start it again with `START-HERE.bat`; update by running the one-liner again (or `UPDATE.bat` in a clone). Every option and where files go:
 [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Models
@@ -96,7 +95,7 @@ The server listens on `127.0.0.1` only. Before opening it to a network set an AP
 
 - [docs/FORK.ru.md](docs/FORK.ru.md) - what the fork adds, all measurements, the recommended config (Russian)
 - [docs/ROADMAP.ru.md](docs/ROADMAP.ru.md) - plans: pictures, audio and video, speed, quality (Russian)
-- [docs/INSTALL.md](docs/INSTALL.md) - install options, AMD / Intel / Mac / several cards (upstream paths, not tested by the fork), settings
+- [docs/INSTALL.md](docs/INSTALL.md) - install options, several cards, settings
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) - when something goes wrong; bugs go to [issues](https://github.com/Asofwar/Strata-Turbo/issues)
 - [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) - how a big model fits on a PC; every part and number: [DETAILS.md](docs/DETAILS.md), [the paper](docs/paper/Strata-Paper.pdf)
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)

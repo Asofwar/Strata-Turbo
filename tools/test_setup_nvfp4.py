@@ -279,15 +279,6 @@ class MockedInstall(unittest.TestCase):
         self.assertFalse({"--mmap-experts", "--resident-experts"} & set(a))
         self.assertEqual(a[a.index("--resident-budget-gib") + 1], "40")
 
-    def test_amd_is_refused_with_a_recommendation(self):
-        import test_setup_golden as G
-        ram, _ = G.PROFILES["128GB-1x24GB"]
-        amd = [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.9, "arch": "gfx1201"}]
-        code, out, cfg, _ = G.install(ram, [], ["--family", "nvfp4", "--no-start", "--backend", "hip"],
-                                      extra=[mock.patch.object(setup, "amd_gpus", lambda *a, **k: amd)])
-        self.assertNotEqual(code, 0)
-        self.assertIn("UD-IQ4_XS", out)
-
 
 if __name__ == "__main__":
     unittest.main()

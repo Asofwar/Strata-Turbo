@@ -44,16 +44,6 @@ def memory() -> dict[str, int | None]:
             status.dwLength = ctypes.sizeof(_Status)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
                 return {"total_mib": int(status.ullTotalPhys // MIB), "available_mib": int(status.ullAvailPhys // MIB)}
-        elif sys.platform == "darwin":
-            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
-                                       timeout=5).stdout.strip()) // MIB
-            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
-            page = int(re.search(r"page size of (\d+)", vm).group(1)) if re.search(r"page size of (\d+)", vm) else 16384
-            pages = 0
-            for key in ("Pages free", "Pages inactive", "Pages speculative"):
-                m = re.search(rf"{key}:\s+(\d+)", vm)
-                pages += int(m.group(1)) if m else 0
-            return {"total_mib": total, "available_mib": pages * page // MIB}
         else:
             info: dict[str, int] = {}
             for line in Path("/proc/meminfo").read_text().splitlines():
@@ -157,11 +147,6 @@ def cpu() -> dict[str, Any]:
             except OSError:
                 pass
             physical, hybrid = _windows_cores()
-        elif sys.platform == "darwin":
-            model = (_run(["sysctl", "-n", "machdep.cpu.brand_string"]) or model).strip()
-            phys = _run(["sysctl", "-n", "hw.physicalcpu"])
-            physical = int(phys) if phys and phys.strip().isdigit() else None
-            hybrid = False
     except Exception:  # noqa: BLE001
         pass
     return {"model": model, "logical": logical, "physical": physical, "hybrid": hybrid}

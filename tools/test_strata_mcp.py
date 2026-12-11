@@ -298,7 +298,6 @@ class Validation(FakeRoot):
         self.assertRejected("strata_install", {"gpu": "1; calc"}, "whole number")
         self.assertRejected("strata_install", {"gpu": 0, "gpus": "0,1"}, "not both")
         self.assertRejected("strata_install", {"port": 80}, "between")
-        self.assertRejected("strata_install", {"backend": "rocm"}, "backend must be one of")
         self.assertRejected("strata_install", {"command": "setup.py --build"}, "unknown argument")
         res, err = self.call("strata_install", {"family": "swift", "model": "IQ3_S"})
         self.assertFalse(err, res)                      # Swift 1.5 got its IQ3_S (same shard layout as its IQ2_XS)
@@ -308,27 +307,13 @@ class Validation(FakeRoot):
         self.assertEqual(res["plan"]["images"], "yes")
         self.assertRejected("strata_install", {"vision": "yes\nrm"}, "control characters")
 
-    def test_amd_vision_follows_the_picture_rule(self):
-        """Owner rule 2026-10-18: pictures are on for AMD too, on Linux and Windows (setup picks the reader: CPU under 24 GB, GPU from 24 GB)."""
-        for win in (False, True):
-            with mock.patch.object(M, "WIN", win):
-                for asked in ("yes", "gpu", "cpu"):
-                    res, err = self.call("strata_install", {"backend": "hip", "vision": asked})
-                    self.assertFalse(err, res)
-                    self.assertEqual(res["plan"]["images"], asked)
-                    self.assertIn("--vision " + asked, res["plan"]["setup_command"])
-                res, err = self.call("strata_install", {"backend": "hip", "vision": "no"})
-                self.assertFalse(err, res)
-                self.assertEqual(res["plan"]["images"], "no")
 
     def test_pictures_default_on(self):
-        """Nothing asked: pictures are on where the model can read them (any backend), off for a model that cannot."""
-        for backend in (None, "cuda", "hip"):
-            args = {"backend": backend} if backend else {}
-            res, err = self.call("strata_install", args)
-            self.assertFalse(err, res)
-            self.assertEqual(res["plan"]["images"], "yes")
-            self.assertIn("--vision yes", res["plan"]["setup_command"])
+        """Nothing asked: pictures are on where the model can read them, off for a model that cannot."""
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["plan"]["images"], "yes")
+        self.assertIn("--vision yes", res["plan"]["setup_command"])
         res, err = self.call("strata_install", {"vision": "no"})
         self.assertFalse(err, res)
         self.assertEqual(res["plan"]["images"], "no")
@@ -627,16 +612,16 @@ class Helpers(unittest.TestCase):
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}],
                                           "cpu": {"avx2": True}}
         s.disk_free = lambda p: 1000.0
-        plan, args = M.Tools(s).install_plan("qwen36", "UD-Q4_K_XL", 32768, "yes", "int8", None, None, None, "auto", None, None)
+        plan, args = M.Tools(s).install_plan("qwen36", "UD-Q4_K_XL", 32768, "yes", "int8", None, None, "auto", None, None)
         self.assertEqual((plan["title"], plan["download_gb"], plan["family"]), ("Qwen3.6-35B-A3B UD-Q4_K_XL", 22.9, "qwen36"))
         self.assertEqual(args[:10], ["--yes", "--no-start", "--family", "qwen36", "--model", "UD-Q4_K_XL", "--context", "32768",
                                      "--vision", "yes"])
         for flag in ("--kv", "--low-ram", "--experimental-speed-projection"):      # Flash-Next settings: setup would only warn
             self.assertNotIn(flag, args)
-        plan, _a = M.Tools(s).install_plan("qwen36", None, 32768, "no", None, None, None, None, None, None, None)
+        plan, _a = M.Tools(s).install_plan("qwen36", None, 32768, "no", None, None, None, None, None, None)
         self.assertEqual(plan["model"], "UD-Q4_K_XL")
         with self.assertRaises(M.ToolError):
-            M.Tools(s).install_plan("qwen36", "IQ3_S", 32768, "no", None, None, None, None, None, None, None)
+            M.Tools(s).install_plan("qwen36", "IQ3_S", 32768, "no", None, None, None, None, None, None)
 
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
@@ -652,146 +637,6 @@ class Helpers(unittest.TestCase):
         r = s.recommend({"ram_gb": 64, "gpus": [{**gpu[0], "vram_gb": 12.0}], "cpu": {"avx2": True}})
         self.assertEqual(r["context"], 32768)
 
-
-class MacCatalog(unittest.TestCase):
-    """A Mac (Apple Silicon): one pool of unified memory, judged by strata_control/mac_fit.py (the rules metal/setup_mac.py uses)."""
-
-    def hw(self, ram, macos="27.2", chip="Apple M4"):
-        from strata_control import mac_fit
-        s = M.Strata(HERE.parent)
-        info = {"chip": chip, "ram_gb": float(ram), "macos": macos, "arm64": True, "clt": "", "perf_cores": 4}
-        with mock.patch.object(M.sys, "platform", "darwin"), mock.patch.object(mac_fit, "mac_info", return_value=info):
-            hw = s._hardware()
-        return s, hw
-
-    def test_the_hardware_is_one_apple_gpu_with_unified_memory(self):
-        s, hw = self.hw(32)
-        self.assertEqual(hw["ram_gb"], 32.0)
-        self.assertEqual(len(hw["gpus"]), 1)
-        g = hw["gpus"][0]
-        self.assertEqual((g["vendor"], g["name"], g["usable"], g["vram_gb"], g["unified_gb"]), ("apple", "Apple M4", True, 0.0, 32.0))
-        self.assertEqual(hw["mac"]["unified_gb"], 32.0)
-        self.assertFalse(hw["nvidia_smi"])
-
-    def test_recommendation_by_unified_memory(self):
-        cases = {32: ("Q2_0", 32768), 48: ("Q2_0", 32768), 80: ("IQ3_XXS", 32768), 128: ("IQ3_S", 65536)}
-        for ram, (model, ctx) in cases.items():
-            s, hw = self.hw(ram)
-            r = s.recommend(hw)
-            self.assertEqual((r["family"], r["model"], r["context"], r["backend"]), ("qwen", model, ctx, "metal"), ram)
-            self.assertNotIn("NVIDIA", r["why"])
-            self.assertFalse([n for n in r["notes"] if "UD-" in n], "the Unsloth sizes are not offered in the app yet")
-        s, hw = self.hw(32)
-        self.assertIn("read from the SSD", s.recommend(hw)["why"])
-        s, hw = self.hw(128)
-        self.assertIn("stays in memory", s.recommend(hw)["why"])
-
-    def test_a_mac_too_small_or_too_old_has_no_recommendation_and_says_why(self):
-        s, hw = self.hw(8)
-        r = s.recommend(hw)
-        self.assertIsNone(r["model"])
-        self.assertIn("8 GB of unified memory", r["why"])
-        s, hw = self.hw(32, macos="14.6")
-        r = s.recommend(hw)
-        self.assertIsNone(r["model"])
-        self.assertIn("macOS 15 or newer", r["why"])
-
-    def test_the_model_list_is_the_macs_sizes_with_unified_memory_verdicts(self):
-        s, hw = self.hw(32)
-        fams = s.model_table(hw)
-        self.assertEqual([f["family"] for f in fams], ["qwen"], "no Unsloth, Swift or NVFP4 on a Mac in the app")
-        by = {x["model"]: x for x in fams[0]["sizes"]}
-        self.assertEqual(list(by), ["Q2_0", "IQ3_XXS", "IQ3_S"])
-        self.assertIn("read from the SSD", by["Q2_0"]["on_this_pc"])
-        self.assertIn("slower", by["Q2_0"]["on_this_pc"])
-        self.assertIn("~14 tok/s", by["Q2_0"]["on_this_pc"])
-        self.assertTrue(by["IQ3_S"]["on_this_pc"].startswith("slow here"))
-        self.assertTrue(all(x["images"] for x in by.values()), "the Mac engine carries the Metal picture reader: pictures are on")
-        s, hw = self.hw(128)
-        self.assertEqual({x["on_this_pc"] for x in s.model_table(hw)[0]["sizes"]}, {"fits"})
-        s, hw = self.hw(8)
-        self.assertEqual({x["on_this_pc"] for x in s.model_table(hw)[0]["sizes"]}, {"does not fit"})
-
-    def test_the_install_plan_on_a_mac_has_no_card_kv_or_ram_options(self):
-        s, hw = self.hw(32)
-        s.hardware = lambda fresh=False: hw
-        s.disk_free = lambda p: 1000.0
-        with tempfile.TemporaryDirectory() as own:
-            plan, args = M.Tools(s).install_plan("qwen", "Q2_0", None, "no", "int8", 0, None, None, "auto", None, None, own)
-        self.assertEqual(plan["context"], 32768)
-        self.assertEqual(args[:9], ["--yes", "--no-start", "--family", "qwen", "--model", "Q2_0", "--context", "32768", "--vision"])
-        for flag in ("--kv", "--gpu", "--gpus", "--low-ram", "--backend"):
-            self.assertNotIn(flag, args)
-        self.assertIn("--gguf-dir", args)
-        with tempfile.TemporaryDirectory() as own:      # nothing said about pictures: on, as everywhere (the Mac's reader is the Metal one)
-            _plan, args = M.Tools(s).install_plan("qwen", "Q2_0", None, None, "int8", 0, None, None, "auto", None, None, own)
-        self.assertEqual(args[args.index("--vision") + 1], "yes")
-        with self.assertRaises(M.ToolError):
-            s2, hw2 = self.hw(8)
-            s2.hardware = lambda fresh=False: hw2
-            M.Tools(s2).install_plan(None, None, None, None, None, None, None, None, None, None, None)
-
-    def test_a_pc_is_unchanged(self):
-        s = M.Strata(HERE.parent)
-        r = s.recommend({"ram_gb": 96, "gpus": [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}],
-                         "cpu": {"avx2": True}})
-        self.assertEqual((r["family"], r["model"]), ("qwen", "IQ3_S"))
-        self.assertIn("unsloth", [f["family"] for f in s.model_table({"ram_gb": 96, "gpus": []})])
-
-
-class MixedGraphics(unittest.TestCase):
-    def test_an_integrated_amd_gpu_beside_an_nvidia_card_is_not_offered(self):
-        s = M.Strata(HERE.parent)
-        S = s.setup_module()
-        nv = [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.8, "arch": "120", "driver": "580.95"}]
-        igpu = [{"index": 0, "name": "AMD Radeon Graphics", "vram_gb": 0.5, "arch": "gfx1036", "uma": True}]
-        with mock.patch.object(M.sys, "platform", "linux"), mock.patch.object(M, "WIN", False),                 mock.patch.object(S, "gpus", lambda: [dict(g) for g in nv]), mock.patch.object(S, "gpu_problem", lambda g: None),                 mock.patch.object(S, "amd_gpus", lambda: [dict(g) for g in igpu]), mock.patch.object(S, "amd_problem", lambda g: None):
-            hw = s._hardware()
-        by = {g["vendor"]: g for g in hw["gpus"]}
-        self.assertTrue(by["nvidia"]["usable"])
-        self.assertFalse(by["amd"]["usable"])
-        self.assertIn("NVIDIA card", by["amd"]["problem"])
-        rec = s.recommend({**hw, "ram_gb": 92.0})
-        self.assertEqual((rec["backend"], rec["gpu"]["name"]), ("cuda", "NVIDIA GeForce RTX 5090"))
-        # with no NVIDIA card the integrated GPU stays what it was
-        with mock.patch.object(M.sys, "platform", "linux"), mock.patch.object(M, "WIN", False),                 mock.patch.object(S, "gpus", lambda: []), mock.patch.object(S, "amd_gpus", lambda: [dict(g) for g in igpu]),                 mock.patch.object(S, "amd_problem", lambda g: None):
-            self.assertTrue(s._hardware()["gpus"][0]["usable"])
-
-    def test_an_amd_card_the_installed_engine_has_no_code_for_is_not_usable(self):
-        """#3203: the engine package lists its GPU code; a card outside it is flagged unusable with the plain reason, so no list offers it."""
-        status = {"usable": True, "engine": {"backend": "hip", "archs": ["gfx1200", "gfx1201"]}}
-        hw = {"gpus": [{"vendor": "amd", "index": 0, "name": "AMD Radeon 760M", "arch": "gfx1103", "usable": False, "problem": "integrated"},
-                       {"vendor": "amd", "index": 1, "name": "AMD Radeon RX 6800 XT", "arch": "gfx1030", "usable": True, "problem": None},
-                       {"vendor": "amd", "index": 2, "name": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "usable": True, "problem": None},
-                       {"vendor": "nvidia", "index": 0, "name": "NVIDIA GeForce RTX 3060", "arch": "86", "usable": True, "problem": None}]}
-        with mock.patch("strata_control.engine_component.status", lambda: status):
-            M.Strata._engine_code(hw)
-        by = {g["name"]: g for g in hw["gpus"]}
-        self.assertFalse(by["AMD Radeon RX 6800 XT"]["usable"])
-        self.assertIn("no ready-made Strata engine for the AMD RX 6000 series", by["AMD Radeon RX 6800 XT"]["problem"])
-        self.assertEqual(by["AMD Radeon 760M"]["problem"], "integrated", "an earlier reason stays")
-        self.assertTrue(by["AMD Radeon RX 9070 XT"]["usable"])
-        self.assertTrue(by["NVIDIA GeForce RTX 3060"]["usable"])
-        # no engine package that lists archs (a source build, no engine yet): nothing is judged
-        for other in ({"usable": False}, {"usable": True, "engine": {"backend": "cuda", "archs": ["sm_86"]}}):
-            again = {"gpus": [{"vendor": "amd", "index": 1, "name": "x", "arch": "gfx1030", "usable": True, "problem": None}]}
-            with mock.patch("strata_control.engine_component.status", lambda other=other: other):
-                M.Strata._engine_code(again)
-            self.assertTrue(again["gpus"][0]["usable"])
-
-    @mock.patch("strata_control.engine_component.status", lambda: {"usable": False})   # not this PC's installed (CUDA) engine
-    def test_windows_lists_an_amd_card_and_not_the_integrated_radeon(self):
-        s = M.Strata(HERE.parent)
-        S = s.setup_module()
-        cards = [{"index": 0, "name": "AMD Radeon RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201", "driver": "32.0.1"},
-                 {"index": 1, "name": "AMD Radeon(TM) Graphics", "vram_gb": 0.5, "arch": "unknown (PCI 164E)", "driver": "32.0.1"}]
-        with mock.patch.object(M, "WIN", True), mock.patch.object(S, "gpus", lambda: []),                 mock.patch.object(S, "amd_gpus", lambda: [dict(g) for g in cards]),                 mock.patch.object(M, "windows_video_controllers", lambda: [{"name": "AMD Radeon RX 9070 XT", "driver": "32"}]),                 mock.patch.object(S, "ram_gb", lambda: 64.0), mock.patch.object(S, "page_file_gb", lambda: 10.0):
-            hw = s._hardware()
-            by = {g["name"]: g for g in hw["gpus"]}
-            self.assertTrue(by["AMD Radeon RX 9070 XT"]["usable"])
-            self.assertFalse(by["AMD Radeon(TM) Graphics"]["usable"])
-            rec = s.recommend({**hw, "ram_gb": 64.0})
-            self.assertEqual((rec["backend"], rec["gpu"]["name"]), ("hip", "AMD Radeon RX 9070 XT"))
 
 
 if __name__ == "__main__":

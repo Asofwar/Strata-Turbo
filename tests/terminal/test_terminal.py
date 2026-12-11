@@ -285,7 +285,6 @@ class ContractTests(unittest.TestCase):
         cuda_env = {"CUDA_VISIBLE_DEVICES": "2,0,3,1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
         self.assertEqual(visible_device_order(cuda_env, "cuda"), [2, 0, 3, 1])
         self.assertEqual(visible_device_order({"CUDA_VISIBLE_DEVICES": "2,0,3,1"}, "cuda"), [])
-        self.assertEqual(visible_device_order({"HIP_VISIBLE_DEVICES": "1,0"}, "hip"), [1, 0])
         self.assertEqual(visible_device_order({**cuda_env, "CUDA_VISIBLE_DEVICES": "2,2"}, "cuda"), [])
         self.assertEqual(visible_device_order({**cuda_env, "CUDA_VISIBLE_DEVICES": "9" * 6000}, "cuda"), [])
         self.assertEqual(visible_device_order({"CUDA_VISIBLE_DEVICES": "2,0"}, "sycl"), [])
@@ -604,14 +603,6 @@ class ContractTests(unittest.TestCase):
                     mock.patch.object(server, "StrataEngine", side_effect=AssertionError("engine started")):
                 self.assertEqual(server.main(["--engine", "strata", "--config", str(profile),
                                               "--host", "0.0.0.0", "--port", "0"]), 2)
-
-    def test_code_run_uses_missing_component_exit_until_shared_harness_arrives(self):
-        output = io.StringIO()
-        with redirect_stdout(output):
-            code = main(["code", "run", "--prompt-file", "task.md", "--policy", "policy.json",
-                         "--output", "jsonl"])
-        self.assertEqual(code, 5)
-        self.assertEqual(json.loads(output.getvalue())["error"]["code"], 5)
 
 
 try:

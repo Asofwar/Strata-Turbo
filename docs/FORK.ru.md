@@ -481,9 +481,8 @@ START-HERE.bat --setup --family ornith-abl
 - Клон репозитория: `UPDATE.bat` (на Linux `update.sh`) делает `git pull` из этого форка и обновляет пакеты Python;
   движок остаётся, пока его версия не ниже `MIN_ENGINE` из `setup.py`. Если setup решит, что движок нужен новый,
   он скачает его из релизов форка (`PREBUILT_URL`, `REPO` в `setup.py` указывают на Asofwar/Strata-Turbo).
-- `strata update` не нужен: у форка нет подписанного фида обновлений, команда ничего не найдёт и ничего не поменяет.
-  Не запускайте её с фидом upstream (`--feed`, `STRATA_UPDATE_FEED`): она поставит движок upstream, в котором нет
-  пути `--pack` для Qwen3.6, Ornith и Cyber-Tiel.
+- Установка через лёгкий установщик (1.6.0 и новее) обновляется сама при запуске с иконки. Команды `strata update`
+  и `strata launch` в форке удалены: у форка нет подписанного фида обновлений.
 - Не распаковывайте поверх установки zip из upstream (Niko1221/Strata): код upstream ждёт свой движок.
 - Конфиг, записанный старым setup, можно не переписывать: лишний `STRATA_PROMPT_ATTN_FP16ACC` ничего не меняет, а
   значения `DENSE_IMMA=2|3`, `FP16ACC=3`, `ATTN_WINDOW_PREC=3` и `ATTN_WINDOW_SMALL` больше 1 работают как
@@ -496,7 +495,7 @@ START-HERE.bat --setup --family ornith-abl
 ## Ограничения и что не проверено
 
 - **Одно железо.** Всё измерено на одном ПК: RTX 5080 (sm_120), i9-14900K, Windows 11. Другие карты и Linux не
-  проверялись; HIP-сборка новых ядер не запускалась (на ПК нет ROCm). SYCL путь `--pack` не принимает.
+  проверялись. Бэкенды AMD (HIP), Intel (SYCL) и Mac (Metal) из форка удалены: только NVIDIA.
 - **Размеры IQ3** (Ornith IQ3_S, Cyber-Tiel UD-IQ3_XXS) не запускались. Их память в таблицах оценена по файлу.
 - **`--batch`** (несколько запросов сразу) на пути `--pack` не запускался. Setup его не предлагает: один запрос за раз.
 - **Картинки** для `ornith-abl` и `cyber-tiel` выключены. У Ornith-abl нет mmproj; mmproj Cyber-Tiel не проверялся.

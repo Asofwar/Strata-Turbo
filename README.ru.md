@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>Русский</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a></p>
+<p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
 
 <h3 align="center">Агенты для кода с контекстом 262K на одной видеокарте 16 GB</h3>
 
@@ -67,8 +67,8 @@ curl -fsSL https://github.com/Asofwar/Strata-Turbo/releases/latest/download/inst
 **Через ИИ-ассистента:** вставьте в Claude Code, Codex или Cursor
 `Set up Strata on this PC for me: https://github.com/Asofwar/Strata-Turbo - follow docs/AI_SETUP.md in that repository.`
 
-Следующий запуск — снова `START-HERE.bat`; обновление — ещё раз однострочник (или `UPDATE.bat` в клоне). `strata update`
-не используйте: подписанного фида у форка нет. Все варианты, другое железо и где лежат файлы:
+Следующий запуск — снова `START-HERE.bat`; обновление — ещё раз однострочник (или `UPDATE.bat` в клоне).
+Все варианты и где лежат файлы:
 [docs/INSTALL.md](docs/INSTALL.md) (на английском).
 
 ## Модели
@@ -96,7 +96,7 @@ curl -fsSL https://github.com/Asofwar/Strata-Turbo/releases/latest/download/inst
 
 - [docs/FORK.ru.md](docs/FORK.ru.md) — что добавляет форк, все замеры, рекомендуемый конфиг
 - [docs/ROADMAP.ru.md](docs/ROADMAP.ru.md) — планы: картинки, звук и видео, скорость, качество
-- [docs/INSTALL.md](docs/INSTALL.md) — варианты установки, AMD / Intel / Mac / несколько карт (пути upstream, форк их не проверял), настройки
+- [docs/INSTALL.md](docs/INSTALL.md) — варианты установки, несколько карт, настройки
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — если что-то пошло не так; ошибки — в [issues](https://github.com/Asofwar/Strata-Turbo/issues)
 - [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) — как большая модель помещается в ПК; все детали и числа: [DETAILS.md](docs/DETAILS.md), [статья](docs/paper/Strata-Paper.pdf)
 - [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)

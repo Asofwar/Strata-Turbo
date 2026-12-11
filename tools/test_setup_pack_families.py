@@ -80,7 +80,7 @@ class InstallPack(unittest.TestCase):
         eng = self.root / "engine"
         built = self.root / "built"
 
-        def engine_step(a, gpu, hip, amd, cuda_tk, vision):
+        def engine_step(a, gpu, cuda_tk, vision):
             self.calls.append(("engine", vision))
             return self.root / "llama", eng, {"version": "0.1.46"}, ["/libs"], gpu, vision
 
@@ -115,7 +115,7 @@ class InstallPack(unittest.TestCase):
     def install(self, family="cyber-tiel", ram=64.0, vram=16.0, **kw):
         gpu = {"index": 0, "count": 1, "vram_gb": vram, "name": "Test GPU"}
         return run(setup.install_own_path, args(family=family, models_dir=str(self.root / "models"), **kw), family,
-                   gpu, False, [], 13, [], 8080, ram, None)
+                   gpu, 13, [], 8080, ram, None)
 
     def test_cyber_tiel_writes_a_pack_config(self):
         rc, out = self.install(model="UD-IQ4_XS")

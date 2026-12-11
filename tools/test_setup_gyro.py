@@ -39,7 +39,7 @@ class GyroCatalog(unittest.TestCase):
         self.assertIn("Qwen Community License 1.0", setup.FAMILIES["gyro"]["license"])
 
     def test_never_the_default_family(self):
-        self.assertEqual(setup.menu_families(False)[0], "qwen")
+        self.assertEqual(setup.menu_families()[0], "qwen")
         self.assertNotIn("gyro", setup.RECOMMENDED_SIZES)
 
     def test_memory_is_vram_plus_ram(self):

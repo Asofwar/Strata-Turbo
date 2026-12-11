@@ -138,13 +138,6 @@ def flag_argv(flag: str, value: Any) -> list[str]:
 def _why_excluded(dim: Dimension, backend: str) -> str | None:
     if backend in dim.backends:
         return None
-    if backend == "metal":
-        if dim.id in ("vram_reserve", "pcie_frac", "expert_cache"):
-            return ("the Apple Silicon engine does not parse this flag; it is an NVIDIA/AMD device "
-                    "concept, so a sweep could only record a boot failure")
-        if dim.id in ("host_core", "pool_affinity", "pool_workers"):
-            return ("the Metal build's CPU-side pool is not exposed; the flag parses but its "
-                    "entry point is one of the unported kernels (metal/src/engine/stubs.cpp)")
     return f"not a {backend} setting"
 
 

@@ -33,21 +33,8 @@ def add_status(sp: argparse._SubParsersAction) -> None:
     status.add_argument("--quiet", action="store_true", help="suppress human informational output")
 
 
-def running_launch() -> dict | None:
-    """The server a `strata launch` has running (address and its key), when no address was given: so `strata monitor` needs no --url.
-    Nothing is read when a connection, STRATA_URL or STRATA_CONNECTION names the server, and a thin monitor bundle has no launch code."""
-    if os.environ.get("STRATA_URL") or os.environ.get("STRATA_CONNECTION"):
-        return None
-    try:
-        from strata_cli.launch.cmd import launch_info
-        info = launch_info()
-    except Exception:                                    # noqa: BLE001 - no launch code, no profiles: use the default address
-        return None
-    return info if info and info.get("running") and info.get("url") else None
-
-
 def add_monitor(sp: argparse._SubParsersAction) -> None:
-    monitor = sp.add_parser("monitor", help="read-only terminal monitor: seven views (Overview ... Logs, Connect), the same as the one strata launch opens")
+    monitor = sp.add_parser("monitor", help="read-only terminal monitor: seven views (Overview ... Logs, Connect)")
     _connection(monitor)
     monitor.add_argument("--once", action="store_true", help="print one snapshot without starting the TUI")
     monitor.add_argument("--output", choices=("human", "json"), default="human")
@@ -192,10 +179,9 @@ def run(a: argparse.Namespace) -> int:
             return _error("JSON monitor output requires --once; interactive monitor uses a terminal", 2, machine)
         if a.command == "monitor" and not a.once and not sys.stdout.isatty():
             return _error("interactive monitor needs a terminal; use --once or strata status --json", 2, machine)
-        found = running_launch() if a.command == "monitor" and not (a.url or a.connection) else None
-        resolved = connections.resolve(url=found["url"] if found else a.url, connection=a.connection,
+        resolved = connections.resolve(url=a.url, connection=a.connection,
                                        credential_env=a.credential_env, timeout=a.timeout)
-        endpoint = Endpoint(resolved["url"], os.environ.get(resolved["credential_env"]) or (found or {}).get("key"),
+        endpoint = Endpoint(resolved["url"], os.environ.get(resolved["credential_env"]),
                             resolved["timeout_s"], resolved["prefix"])
         if a.command == "logs":
             from strata_cli.logs import run as run_logs
@@ -212,21 +198,11 @@ def run(a: argparse.Namespace) -> int:
                 print(render_view(snapshot, "overview", width=80, height=24))
             return 0
         try:
-            from strata_cli.launch.monitor_ext import LaunchMonitor
+            from strata_cli.monitor import MonitorApp
         except ImportError:
-            # the portable monitor bundle carries the read-only client only (no launch/Connect view): run the plain Monitor
-            try:
-                from strata_cli.monitor import MonitorApp
-            except ImportError:
-                return _error("monitor component missing; install the optional terminal UI dependency", 5, machine)
-            MonitorApp(endpoint, None, interval=a.interval, requests=a.requests,
-                       theme=a.theme, color=a.color, glyphs=a.glyphs).run()
-            return 0
-        # the one monitor, with the same seven views as the one `strata launch` opens (Connect is key 7 and works against this --url
-        # server); q just detaches here: nothing was started by this command, so there is nothing to stop
-        LaunchMonitor(endpoint, None, info={"url": endpoint.base_url, "urls": [endpoint.base_url], "key": endpoint.credential or "", "model": "",
-                                            "profile": None, "name": None}, ask_quit=False, interval=a.interval, requests=a.requests,
-                      theme=a.theme, color=a.color, glyphs=a.glyphs).run()
+            return _error("monitor component missing; install the optional terminal UI dependency", 5, machine)
+        MonitorApp(endpoint, None, interval=a.interval, requests=a.requests,
+                   theme=a.theme, color=a.color, glyphs=a.glyphs).run()
         return 0
     except ClientError as e:
         return _error(str(e), e.exit_code, machine)

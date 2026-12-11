@@ -470,9 +470,6 @@ private:
     int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
-#if defined(STRATA_GPU_METAL)
-    void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
-#endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     RowMaskFn row_masks_;                ///< set_row_masks: the next window's grammar masks (empty: none)

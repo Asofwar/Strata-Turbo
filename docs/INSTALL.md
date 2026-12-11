@@ -1,7 +1,7 @@
 # Installing Strata
 
-Everything about installing, starting, updating and configuring Strata, on Windows, Linux and Mac, with an NVIDIA
-or an AMD graphics card or an Apple Silicon Mac. The short version is in the [README](../README.md#install). An AI
+Everything about installing, starting, updating and configuring Strata Turbo, on Windows or Linux with an NVIDIA
+graphics card. The short version is in the [README](../README.md#install). An AI
 coding assistant can do all of this for you with [AI_SETUP.md](AI_SETUP.md).
 
 This is Strata Turbo, Asofwar's fork, and it installs from the fork's [releases](https://github.com/Asofwar/Strata-Turbo/releases). There are three
@@ -10,17 +10,13 @@ ways. Take the first one on a Windows PC with an NVIDIA RTX card:
 1. **[The release zip](#the-release-zip-windows-nvidia):** the fork's code and a ready engine in one zip. Unzip it and run
    `START-HERE.bat`. The [easy installer](EASY_INSTALL.md) does this for you, with no questions.
 2. **[One line](#one-line):** a script from the same release that does this for you (on Linux it builds from source).
-3. **[From source](#from-source-windows):** `START-HERE.bat` on Windows, `./setup.sh` on Linux and Mac. It builds or
+3. **[From source](#from-source-windows):** `START-HERE.bat` on Windows, `./setup.sh` on Linux. It builds or
    fetches the engine itself.
 
-The fork does not ship the desktop app installers (`.exe`, `.AppImage`, `.dmg`), the Terminal's installer, the signed update
-feed (`strata update`), or builds for Mac, AMD (HIP) and Intel. [The app](#the-app) and [the Terminal](#the-terminal) below
-describe upstream's, and the fork has not tested them. For Mac, AMD and Intel, install from source.
-
 > **On this page:** [What you need](#what-you-need) · [The release zip](#the-release-zip-windows-nvidia) · [One line](#one-line) ·
-> [The app](#the-app) · [The Terminal](#the-terminal) ·
-> [From source: Windows](#from-source-windows) · [Linux](#from-source-linux) ([build from git](#build-from-git-on-linux-to-try-a-pull-request-or-change-the-code)) · [Mac](#from-source-mac) ·
-> [AMD cards](#amd-cards) · [Several cards](#two-or-three-cards) · [Docker](#docker-linux) ·
+> [The Terminal](#the-terminal) ·
+> [From source: Windows](#from-source-windows) · [Linux](#from-source-linux) ([build from git](#build-from-git-on-linux-to-try-a-pull-request-or-change-the-code)) ·
+> [Several cards](#two-or-three-cards) ·
 > [Older CPUs](#older-cpus-experimental) · [Updating](#updating) · [Where things are stored](#where-things-are-stored) ·
 > [Setup's questions](#setups-questions) · [Tuning](#tuning-for-your-pc) · [All options](#options-without-questions)
 
@@ -28,12 +24,12 @@ describe upstream's, and the fork has not tested them. For Mac, AMD and Intel, i
 
 | | |
 | --- | --- |
-| **GPU** | **NVIDIA** RTX 20, 30, 40 or 50 series, **12 GB VRAM or more** (8 GB runs, slowly). Measured on an RTX 5070 and an RTX 3090; RTX 20 (Turing, since 0.1.27) was tested by a contributor on an RTX 2070. **AMD** Radeon RX 7900 XT / XTX, RX 9070 / 9070 XT and Radeon AI PRO R9700 (validated), RX 7800 XT / 7700 XT and RX 9060 XT (validated by their owners), RX 6800 / 6900 series (community-reported), with 12 GB of VRAM or more. See [AMD cards](#amd-cards). |
+| **GPU** | **NVIDIA** RTX 20, 30, 40 or 50 series, **12 GB VRAM or more** (8 GB runs, slowly). Measured on an RTX 5070 and an RTX 3090; RTX 20 (Turing, since 0.1.27) was tested by a contributor on an RTX 2070. |
 | **RAM** | Enough for the size you pick ([which model](MODELS.md#pick-by-memory)); **64 GB** runs every size. A big GPU makes up for less RAM - the [low-RAM mode](MODELS.md#a-big-graphics-card-and-little-ram). |
 | **CPU** | x86-64 with AVX2 (any Intel/AMD desktop CPU from the last ~8 years). AVX-512 (Ryzen 7000/9000) is a bit faster. Older CPUs without AVX2 are experimental and slow: [Older CPUs](#older-cpus-experimental). |
-| **Disk** | The app and its engine take about 1-3 GB. ~70-80 GB free for the model, ~6 GB for the MTP layer (+1 GB with images). Q2_0 on an AVX-512 CPU also writes a one-time ~40 GB copy of its experts for the fast CPU kernel. On Linux with an AMD card, ROCm takes ~10 GB more when setup installs it. An NVMe SSD is strongly recommended: it makes the first start much faster. |
-| **OS** | Windows 10/11, Linux (Ubuntu 22.04/24.04 and Debian 12/13 get everything installed automatically; the app also runs on Fedora 44), or a Mac with Apple Silicon (M1 or newer) and macOS 15 or newer ([Mac](MAC.md)). |
-| **Driver** | **NVIDIA:** a current driver, version 580 or newer ([nvidia.com/drivers](https://www.nvidia.com/drivers) or the NVIDIA App). **AMD:** on Linux the kernel's amdgpu driver (no ROCm install needed); on Windows a current AMD Software: Adrenalin Edition driver ([amd.com/support](https://www.amd.com/en/support)). |
+| **Disk** | Strata and its engine take about 1-3 GB. ~70-80 GB free for the model, ~6 GB for the MTP layer (+1 GB with images). Q2_0 on an AVX-512 CPU also writes a one-time ~40 GB copy of its experts for the fast CPU kernel. An NVMe SSD is strongly recommended: it makes the first start much faster. |
+| **OS** | Windows 10/11, Linux (Ubuntu 22.04/24.04 and Debian 12/13 get everything installed automatically). |
+| **Driver** | **NVIDIA:** a current driver, version 580 or newer ([nvidia.com/drivers](https://www.nvidia.com/drivers) or the NVIDIA App). |
 
 The driver is the only thing you install yourself. With the fork's release zip the engine is inside, and nothing is compiled.
 Installing from source sets up the rest as well, the first time: Python 3.12 if you have none (for your user
@@ -93,69 +89,12 @@ To read a script before you run it, download it first (`curl -fsSL <address> -o 
 or, in PowerShell, `irm <address> -OutFile install.ps1`), read it, then run it. How far to trust such a line:
 [SECURITY.md](../SECURITY.md#how-far-to-trust-curl--sh-and-irm--iex).
 
-## The app
-
-> **The fork does not ship this.** It publishes no app installers (`.exe`, `.AppImage`, `.dmg`) and no `latest.json` for the app's
-> updater. This section describes upstream's app. The app's code is in `apps/desktop` and `apps/host`; the fork has not built or
-> tested it. To install the fork, use [the release zip](#the-release-zip-windows-nvidia) or [from source](#from-source-windows).
-
-The app is the easiest way. It has the engine inside, so there is nothing to build and no setup window.
-
-1. Get the installer for your system. Upstream publishes them; the fork's [releases page](https://github.com/Asofwar/Strata-Turbo/releases/latest)
-   has none. An installer is for one make of graphics card (NVIDIA or AMD): take the one that matches yours.
-   - **Windows 10 / 11:** run the `.exe`. It installs for your user and needs no administrator rights. Windows may
-     say "Windows protected your PC", because the installer is not code-signed yet. Choose **More info**, then
-     **Run anyway**. The installer asks for the folder (by default `%LOCALAPPDATA%\Programs\Strata`): on a PC
-     with little space on C:, pick a folder on another drive that you can write to (not Program Files, which needs
-     an administrator). Updates from inside the app go into the same folder. The engine inside the app
-     (`%LOCALAPPDATA%\Strata\components`) stays on C:; `STRATA_COMPONENTS_DIR` moves it, and the models go to the
-     folder you choose in the app.
-   - **Linux:** the `.AppImage`. Make it runnable (right-click, Properties, Permissions, "Allow executing file as
-     program", or `chmod +x`), then double-click it. It needs FUSE 2: `sudo apt install libfuse2` on Ubuntu 22.04,
-     `sudo apt install libfuse2t64` on Ubuntu 24.04 and newer, `sudo dnf install fuse fuse-libs` on Fedora. Without
-     FUSE you can still start it with `--appimage-extract-and-run` after the file name. The NVIDIA build needs
-     driver 580 or newer.
-   - **Mac:** the `.dmg`. Open it, drag Strata onto Applications, then open Strata from there. It needs Apple
-     Silicon and macOS 15 or newer. If macOS says the app is "damaged", the file is fine: see [MAC.md](MAC.md).
-2. Start Strata. The first start is a little slower on Linux and Mac, because the engine inside the app is copied
-   into your home folder.
-3. The first screen reads your PC and recommends a model that fits. Press the install button. The download is
-   big (40-70 GB). If it stops, it continues where it stopped.
-4. Chat. **Closing the window stops Strata and the engine.**
-
-**Update:** Settings, then Updates, then **Check for updates**. The buttons **Update Strata** and **Update engine**
-appear only when something is new. Your models and saved settings are kept. Unload the model first: an engine that
-is running cannot be replaced. **Roll back** in the same place brings the previous engine back.
-
-**Where things are:** the app's settings and chats are in the `.strata` folder in your user folder, the engine
-in `%LOCALAPPDATA%\Strata\components` (Linux and Mac: `~/.local/share/strata/components`), and the models in the
-`Strata` folder in your Documents (you can change the model folder in the app). Removing the app does not remove
-them. **For a bug report:** Settings, Engine, Diagnostics, View logs, **Save logs**.
-
-On a Mac pictures are on by default and read on the GPU ([MAC.md](MAC.md)). Everything else about pictures is in [Setup's questions](#setups-questions).
-
 ## The Terminal
 
-> **The fork does not ship the Terminal's installer or its signed update feed.** Its one-line installers
-> ([above](#one-line)) install the fork and do not put `strata` on your PATH. This section describes upstream's Terminal, which
-> the fork has not tested. A checkout has the same command as `bin/strata` (`bin/strata --help` lists it).
-
-The Terminal is the `strata` command. It uses the same engine, models and saved settings as the app, and it is the
-way for scripts, servers and AI agents. Linux (x86-64), Mac (Apple Silicon) and Windows (x64) are supported.
-
-```sh
-strata launch                                 # guided screens: model, context, pictures, who may connect, then serve
-strata launch --model q2_0 --yes --no-tui    # the same without questions (scripts, agents)
-```
-
-`strata launch` downloads the engine for your graphics card (signed, and test-started before it is used) and the
-model, starts serving on `http://127.0.0.1:8080` and shows the monitor. It never opens a browser unless you add
-`--open`. Its flags and screens: [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md).
-
-**Update:** `strata update --check` says what would change, `strata update` installs the new engine (it is test-started
-first and switched only if that works; the previous engine is kept), `strata components rollback` goes back. It
-refuses while a model is being served. **Check your PC and the installed engine:** `strata doctor`. The fork publishes no
-signed feed, so `strata update` finds nothing in it.
+A checkout has the `strata` command as `bin/strata` (`bin/strata --help` lists it): `serve`, `monitor`, `doctor`,
+`profile` and the rest. The fork's installers do not put it on your PATH, and it has no `launch` or `update`:
+setup (`START-HERE.bat`, `./setup.sh`) installs and starts the server, and `UPDATE.bat` / `update.sh` or the
+[easy installer](EASY_INSTALL.md) update it. More: [TERMINAL.md](TERMINAL.md).
 
 ## From source: Windows
 
@@ -195,24 +134,22 @@ nix develop -c ./setup.sh
 
 ### Build from git on Linux (to try a pull request or change the code)
 
-You do not need the app or the AppImage for this: the source install builds the engine on your PC and keeps
+The source install builds the engine on your PC and keeps
 everything in the checkout, so you can edit, rebuild and test.
 
 ```bash
 git clone https://github.com/Asofwar/Strata-Turbo.git && cd Strata
-./setup.sh              # first run: .venv, the engine build (build/, or build-hip/ on a Radeon), the model, then it serves
+./setup.sh              # first run: .venv, the engine build (build/), the model, then it serves
 ```
 
 - **What it needs:** `git`, a C++ compiler and `cmake` (setup installs the build tools through `sudo apt` on
-  Debian and Ubuntu; elsewhere install them first), and the CUDA Toolkit for NVIDIA or ROCm with the HIP compiler for
-  a Radeon card ([AMD_HIP.md](AMD_HIP.md)). Python goes into `.venv` of the checkout.
+  Debian and Ubuntu; elsewhere install them first), and the CUDA Toolkit. Python goes into `.venv` of the checkout.
 - **After you change the code:** run `./setup.sh` again. It compiles only what changed and starts the model. To
   update without starting: `git pull`, then `./update.sh`. By hand, the build folder is an ordinary CMake build:
-  `cmake --build build --target strata -j8` (`build-hip` for a Radeon card; the options are in
-  [AMD_HIP.md](AMD_HIP.md)).
+  `cmake --build build --target strata -j8`.
 - **To try a pull request:** `git fetch origin pull/<number>/head:pr-<number> && git checkout pr-<number>`, then
   `./setup.sh`. `git checkout main` goes back; the next `./setup.sh` rebuilds.
-- **Settings for the engine** (for example `STRATA_HIPBLASLT_TUNING=/path/to/table.txt`) go into the `"env"` object of
+- **Settings for the engine** (for example `STRATA_PF_GROUP_SCRATCH=1`) go into the `"env"` object of
   `strata-<model>.json`, which `./setup.sh` writes next to the checkout. `./run-<model>.sh` starts the model with it.
 - **The Terminal monitor from a checkout:** the monitor needs one extra package, which the source install does not
   put into `.venv`:
@@ -228,28 +165,6 @@ git clone https://github.com/Asofwar/Strata-Turbo.git && cd Strata
   cmake --build build --target strata -j8`. The options, and the flags setup passes, are in `setup.py` (search for
   `-DSTRATA_`).
 
-## From source: Mac
-
-On an Apple Silicon Mac with macOS 15 or newer, install Apple's Command Line Tools once (`xcode-select --install`),
-then run `./setup.sh` in the Strata folder. It builds the Mac (Metal) engine on your Mac and asks the same
-questions. The app and the Terminal do not build anything. All of it, and what fits which memory size, is in
-[MAC.md](MAC.md).
-
-## AMD cards
-
-The app and the Terminal pick the AMD engine for a Radeon card by themselves. From source the steps are the same as with NVIDIA: `START-HERE.bat` on Windows, `./setup.sh` on Linux. Setup finds the Radeon
-card and chooses the AMD (HIP) engine by itself on a PC with no NVIDIA card Strata can use; `--backend hip` chooses
-it on a PC that has both. Supported cards: RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX 9060 XT
-(gfx1200), RX 9070 / 9070 XT and Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030). Integrated
-Radeon GPUs are listed as not supported.
-
-On Linux setup uses a system ROCm 7 when there is one, or installs ROCm into `.venv` from AMD's wheels (~10 GB, no
-sudo), and compiles the engine on your PC for the card (10-20 minutes, once; it needs a C++ compiler and git:
-`sudo apt install build-essential git`). Several AMD cards share the model with `--gpus`, as on NVIDIA.
-
-What differs from NVIDIA for now: `--calibrate` is NVIDIA-only, and Unsloth's 4-bit model needs an NVIDIA card. Measurements per card, the
-build by hand and the tuning tables: [AMD_HIP.md](AMD_HIP.md).
-
 ## Two or three cards
 
 **Two or three NVIDIA cards?** Just run `START-HERE.bat`: it lists your cards, says which ones Strata can use, and
@@ -258,16 +173,6 @@ its next start. Or choose yourself: `START-HERE.bat --gpus 0,2` (both, remembere
 card, this start only). Each card keeps the experts of its own layers, and prompts flow through the cards in a
 pipeline: on an RTX 5080 + RTX 3090 prompts were read 18-20% faster than on the 5080 alone, decoding on par.
 Every card must be an RTX 20 series or newer with 8 GB or more. See [MULTI_GPU.md](MULTI_GPU.md).
-
-**Several AMD cards:** setup takes one card (the one with the most VRAM, or `--gpu N`) unless you name more:
-`--gpus 1,0` splits the model's layers across them, the first one the main card (numbers as setup lists them). A
-split pays only when no single card holds the model's experts ([AMD_HIP.md](AMD_HIP.md#rdna4-gfx1201)).
-
-## Docker (Linux)
-
-The fork publishes no Docker images and has not tested Docker. [DOCKER.md](DOCKER.md) describes upstream's ready-made images
-(NVIDIA CUDA 13 and 12, AMD, Intel Arc, with the Terminal inside) and how to build an image from this repository yourself:
-`docker build -t strata:src .` (CUDA 13; [DOCKER.md](DOCKER.md#build-it-yourself)).
 
 ## Older CPUs (experimental)
 
@@ -292,7 +197,6 @@ What differs in that build (`STRATA_ISA_FLOOR=avx` or `none`, chosen from the CP
   token as the normal build (ggml-cpu rounds the CPU experts differently, as the AVX2 kernel does from the AVX-512
   one). Contributors ran earlier versions of the same approach on a Xeon E5-2680 (2.87 tok/s with a GTX 1080 Ti)
   and on Xeon E5-2687W / X5690 machines.
-- AMD cards: Linux only (setup compiles the AMD engine there anyway); NVIDIA on Windows and Linux.
 - Two-socket Xeons: memory on the other socket is slow; keep the RAM on one CPU if you can.
 
 By hand: `cmake ... -DSTRATA_ISA_FLOOR=avx` (or `none`) builds it; `STRATA_ISA_FLOOR=avx` set for setup builds it on
@@ -301,16 +205,8 @@ any PC (to try it). Problems and results on real hardware are welcome as GitHub 
 ## Updating
 
 **The fork's release zip:** download the newer `Strata-Turbo-<version>-windows-cuda13.zip`, unzip it into a new folder and run
-`START-HERE.bat`. The models in `Strata-data` are found and reused, and nothing big is downloaded again. Do not use
-`strata update`: the fork publishes no signed update feed, so it finds nothing, and with upstream's feed it would install
-upstream's engine, which has no pack path for the fork's models.
-
-**Upstream's app:** Settings, Updates, **Check for updates**, then **Update Strata** or **Update engine** (see [the app](#the-app)).
-
-**Upstream's Terminal:** `strata update --check`, then `strata update` (see [the Terminal](#the-terminal)). Add `--app` to
-download the app's installer too. Models and saved tuning presets are never downloaded, replaced or deleted by an
-update. How the signed update feed works: [packaging/UPDATES.md](../packaging/UPDATES.md). What Strata downloads and
-how it checks it: [SAFETY.md](SAFETY.md).
+`START-HERE.bat`. The models in `Strata-data` are found and reused, and nothing big is downloaded again. An install made with the [easy installer](EASY_INSTALL.md) (1.6.0 or newer) updates
+itself when you start it from its icon. What Strata downloads and how it checks it: [SAFETY.md](SAFETY.md).
 
 **From source: `UPDATE.bat`** (Linux: `./update.sh`) updates Strata without starting the model - for when the GPU is busy with
 something else, or you just want the new version ready. In a `git clone` it runs `git pull`, then does what
@@ -350,8 +246,7 @@ says so and starts the engine you had.
 
 ## Setup's questions
 
-These are the questions of the installer from source (`START-HERE.bat`, `./setup.sh`). The app's first screen and
-`strata launch` ask the same things in their own look.
+These are the questions of the installer from source (`START-HERE.bat`, `./setup.sh`).
 
 - **Which model and size?** The original, Swift 1.5, the Coder or Unsloth's 4-bit, and Q2_0, IQ2_XS, IQ3_XXS or
   IQ3_S - see [which model](MODELS.md).
@@ -361,10 +256,9 @@ These are the questions of the installer from source (`START-HERE.bat`, `./setup
   262K").
 - **Images?** Whether it should also read pictures. Pictures are on by default for models that can read them. The
   image encoder (0.9 GB) runs on the CPU when your card has less than 24 GB (about 3-13 s per picture, nothing taken
-  from the GPU) and on the GPU from 24 GB (0.1-0.5 s per picture, ~1.4 GB of VRAM kept free for it). The rule is the
-  same for NVIDIA and AMD cards; `--vision gpu` and `--vision cpu` choose the reader yourself, `--vision no` turns
-  pictures off. On a Radeon AI PRO R9700 the GPU reader took 57 ms for a 260-token picture and the CPU reader 3.1 s.
-  A Mac reads on its GPU (0.45 s for a 260-token picture on an M4). [Details](DETAILS.md#images-vision).
+  from the GPU) and on the GPU from 24 GB (0.1-0.5 s per picture, ~1.4 GB of VRAM kept free for it).
+  `--vision gpu` and `--vision cpu` choose the reader yourself, `--vision no` turns
+  pictures off. [Details](DETAILS.md#images-vision).
 - **Experimental speed projection?** Off unless you say yes - [read what it does](DETAILS.md#experimental-speed-projection-experimental-off-by-default)
   first. It changes how the model answers, and only the original model offers it.
 
@@ -418,7 +312,7 @@ Restart Strata after the change. To undo, remove the two entries.
 
 ## Options without questions
 
-For the Terminal, `strata launch --help` lists every flag; the most used are in [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md). These are the options of the installer from source:
+These are the options of the installer from source:
 
 ```
 START-HERE.bat --setup                          install another model, or change context / images
@@ -433,7 +327,6 @@ START-HERE.bat --gpus 0,2                       several GPUs sharing the model
 START-HERE.bat --vram-reserve-mib 2048          leave 2 GB of VRAM free for other programs (remembered)
 START-HERE.bat --no-browser                     do not open the chat page when the model is ready (remembered;
                                                 --browser undoes it)
-START-HERE.bat --setup --backend hip            the AMD engine on a PC that also has an NVIDIA card
 START-HERE.bat --setup --host 0.0.0.0 --api-key <secret>     reachable from other devices, with a key
 START-HERE.bat --calibrate                      tune the engine for this PC (about 15-30 minutes, longer on a slow card), then start
 START-HERE.bat --calibrate-switches             measure the opt-in decode switches on this PC (opt-in), then start
@@ -447,12 +340,6 @@ model's `strata-<model>.json` and starts it; at setup (`--setup --vram-reserve-m
 By hand: add `"--vram-reserve-mib", "2048"` to the config's `"args"` list and restart. The expert cache is then that
 much smaller, so answers can be a little slower. The engine sizes its cache from the VRAM free when it starts: what
 another program already holds then is left alone anyway; the reserve is room for what it takes later.
-
-**An AMD card that also drives a Linux desktop (#560 #516):** with the default reserve the expert cache fills the
-card, and when the desktop (the compositor, a browser, a new app) needs more VRAM, the amdgpu driver moves GPU memory
-to system RAM, which the model's experts already fill: the OOM killer then ends the desktop session (KWin, plasmashell)
-or the compositor fails ("Failed to pin framebuffer"). `./setup.sh --vram-reserve-mib 3072` fixed it in both reports
-(about 2.3 GB fewer experts in VRAM, a few % of speed). Setup and the server window say so on such a PC.
 
 **A card under 8 GB (#496):** when the default reserve leaves the expert cache too little room, the engine lowers the
 reserve (down to 300 MiB) until it fits, and warns if the card then ends nearly full. If the start stops with "no VRAM

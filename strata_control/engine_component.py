@@ -416,10 +416,6 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
         except (OSError, subprocess.SubprocessError):
             continue
         if done.returncode == 0 and done.stdout.strip():
-            if backend == "hip" and "gfx" not in done.stdout:
-                continue
-            if backend == "sycl" and "level_zero" not in done.stdout.lower() and "gpu" not in done.stdout.lower():
-                continue
             return backend, command[0]
     found = _drm_vendor_backend() if os.name != "nt" else _windows_vendor_backend()
     if found:

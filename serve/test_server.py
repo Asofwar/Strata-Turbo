@@ -1894,8 +1894,8 @@ class GpuChoice(unittest.TestCase):
 
     def test_card_order(self):
         """#1352: with an auto layer split the faster card (SMs x clock) goes last; ties, a manual split, a
-        measurement we lack, HIP and "gpu_order": "as_given" keep the config's order."""
-        from serve.server import child_env, hip_speed_scores, ordered_gpus
+        measurement we lack and "gpu_order": "as_given" keep the config's order."""
+        from serve.server import child_env, ordered_gpus
         fast_first = {0: 8448.0 * 2610, 2: 4608.0 * 2575}      # 4070 Ti SUPER (66 SMs) vs 5060 Ti (36 SMs), shaped
         base = {"gpu": [0, 2], "args": []}
         self.assertEqual(ordered_gpus(base, fast_first), [2, 0])
@@ -1906,8 +1906,6 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(ordered_gpus({**base, "gpu_order": "as_given"}, fast_first), [0, 2])
         self.assertEqual(ordered_gpus({**base, "layer_split": "24"}, fast_first), [0, 2])
         self.assertEqual(ordered_gpus({**base, "args": ["--layer-split", "24"]}, fast_first), [0, 2])
-        self.assertEqual(ordered_gpus({**base, "backend": "hip"}, fast_first), [2, 0])           # AMD: same rule
-        self.assertEqual(ordered_gpus({**base, "backend": "hip"}, {0: 7.0, 2: 7.0}), [0, 2])      # identical cards (the R9700s)
         self.assertEqual(ordered_gpus(base, {0: 1.0}), [0, 2])                               # a card unmeasured
         self.assertEqual(ordered_gpus({"gpu": 1, "args": []}, {1: 1.0}), [1])
         self.assertEqual(ordered_gpus({"gpu": [0, 1, 2], "args": []}, {0: 3.0, 1: 9.0, 2: 6.0}), [0, 2, 1])
@@ -1923,81 +1921,13 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(ordered_gpus({"gpu": [0, 1, 2], "args": []}, {0: 3.0, 1: 9.0, 2: 6.0},
                                     {0: 8192, 1: 12288, 2: 24576}), [0, 1, 2])  # tail 1 (12G) < given tail 2 (24G)
         self.assertEqual(child_env({"gpu": [0, 2], "args": [], "gpu_order": "as_given"})["CUDA_VISIBLE_DEVICES"], "0,2")
-        self.assertIsNone(hip_speed_scores([0], root="/nonexistent/kfd"))
 
-    def test_kfd_scores(self):
-        """AMD on Linux: the GPU nodes of the KFD topology, SIMDs x clock, node order = the config's index."""
-        import tempfile
-        from serve.server import hip_speed_scores
-        with tempfile.TemporaryDirectory() as d:
-            for n, simd, clk in ((0, 0, 0), (1, 128, 2350), (2, 64, 2000), (3, 128, 2350)):
-                os.makedirs(os.path.join(d, str(n)))
-                with open(os.path.join(d, str(n), "properties"), "w") as f:
-                    f.write(f"simd_count {simd}\nmax_engine_clk_fcompute {clk}\ngfx_target_version 120001\n")
-            sc = hip_speed_scores([0, 1, 2], root=d)
-            self.assertEqual(sc, {0: 128 * 2350.0, 1: 64 * 2000.0, 2: 128 * 2350.0})
-            self.assertIsNone(hip_speed_scores([0, 1, 2, 3], root=d))      # a card the topology does not have
 
     DEVICES_MINI_PC = (
         "device 0: AMD Radeon 760M Graphics\n  arch gfx1103, 8.0 GiB, wave32\n  cannot run: GPU 0 (AMD Radeon 760M Graphics, gfx1103) is not an "
         "architecture this Strata engine was compiled for (gfx1200,gfx1201); compile it\n"
         "device 1: AMD Radeon RX 9070 XT\n  arch gfx1201, 15.9 GiB, wave32\n")
 
-    def test_automatic_card_skips_what_the_engine_cannot_run(self):
-        """#3203: a mini PC's Radeon 760M is HIP's device 0 and has no code in the engine; Automatic must run on the card behind it."""
-        from serve.server import hip_auto_devices, parse_hip_devices, pick_hip_devices
-        devices = parse_hip_devices(self.DEVICES_MINI_PC)
-        self.assertEqual([(d["index"], d["arch"], d["integrated"], bool(d["cannot_run"])) for d in devices],
-                         [(0, "gfx1103", True, True), (1, "gfx1201", False, False)])
-        self.assertEqual(pick_hip_devices(devices), ([1], None))
-        # an integrated chip that does have code loses to a card of its own; the card of its own wins even when it is device 1
-        both = parse_hip_devices("device 0: Radeon 890M\n  arch gfx1150, 16.0 GiB, wave32\ndevice 1: RX 9070 XT\n  arch gfx1201, 15.9 GiB, wave32\n")
-        self.assertEqual(pick_hip_devices(both), ([1], None))
-        # an integrated chip alone stays the choice; device 0 already right: nothing is changed
-        self.assertEqual(pick_hip_devices(parse_hip_devices("device 0: Radeon 8060S\n  arch gfx1151, 64.0 GiB, wave32\n")), (None, None))
-        self.assertEqual(pick_hip_devices(parse_hip_devices("device 0: R9700\n  arch gfx1201, 31.9 GiB, wave32\ndevice 1: R9700\n  arch gfx1201, 31.9 GiB, wave32\n")), (None, None))
-        self.assertEqual(pick_hip_devices([]), (None, None))
-        # the engine's own flag for an integrated chip is honoured as well
-        flagged = parse_hip_devices("device 0: X\n  arch gfx1300, 8.0 GiB, wave32, integrated\ndevice 1: Y\n  arch gfx1201, 4.0 GiB, wave32\n")
-        self.assertEqual(pick_hip_devices(flagged), ([1], None))
-        # nothing runnable: the plain line names the cards, what the engine is built for and, for the RX 6800 XT, that no package exists
-        nothing = parse_hip_devices(
-            "device 0: AMD Radeon 760M Graphics\n  arch gfx1103, 8.0 GiB, wave32\n  cannot run: x is not an architecture this Strata engine was compiled for "
-            "(gfx1200,gfx1201); y\ndevice 1: AMD Radeon RX 6800 XT\n  arch gfx1030, 16.0 GiB, wave32\n  cannot run: z compiled for (gfx1200,gfx1201); y\n")
-        picked, problem = pick_hip_devices(nothing)
-        self.assertIsNone(picked)
-        self.assertIn("none of this computer's graphics cards has code in this Strata engine (it is built for gfx1200,gfx1201)", problem)
-        self.assertIn("AMD Radeon RX 6800 XT (gfx1030)", problem)
-        self.assertIn("760M Graphics (gfx1103, integrated)", problem)
-        self.assertIn("no ready-made Strata engine for the AMD RX 6000 series", problem)
-        # through the engine's own program, and never over a card the config or the environment names
-        with tempfile.TemporaryDirectory() as d:
-            exe = Path(d) / ("strata.exe" if os.name == "nt" else "strata")
-            probe = Path(d) / ("strata-device.exe" if os.name == "nt" else "strata-device")
-            exe.write_text("")
-            probe.write_text("")
-            cfg = {"backend": "hip", "exe": str(exe), "args": []}
-            done = SimpleNamespace(returncode=0, stdout=self.DEVICES_MINI_PC)
-            with mock.patch("serve.server.subprocess.run", return_value=done) as run, contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(hip_auto_devices(cfg, {}), [1])
-                self.assertEqual(run.call_args[0][0], [str(probe), "--list-devices"])
-                self.assertIn("automatic GPU choice: GPU 1", out.getvalue())
-            with mock.patch("serve.server.subprocess.run", return_value=done) as run:
-                self.assertIsNone(hip_auto_devices({**cfg, "gpu": 0}, {}))
-                self.assertIsNone(hip_auto_devices({**cfg, "hip_ordinal": 2}, {}))
-                self.assertIsNone(hip_auto_devices(cfg, {"HIP_VISIBLE_DEVICES": "0"}))
-                self.assertIsNone(hip_auto_devices({**cfg, "backend": "cuda"}, {}))
-                run.assert_not_called()
-            with mock.patch("serve.server.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="")):
-                self.assertIsNone(hip_auto_devices(cfg, {}))                         # a probe that fails changes nothing
-            with mock.patch("serve.server.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=(
-                            "device 0: A\n  arch gfx1030, 16.0 GiB, wave32\n  cannot run: compiled for (gfx1200)\n"))):
-                with self.assertRaises(SystemExit) as stop:
-                    hip_auto_devices(cfg, {})
-                self.assertIn("none of this computer's graphics cards", str(stop.exception))
-            exe.unlink()
-            probe.unlink()
-            self.assertIsNone(hip_auto_devices(cfg, {}))                            # no probe next to the engine: as before
 
     def test_vision_device(self):
         # #408: the image encoder on its own card; the engine's environment stays as it was
@@ -2010,64 +1940,6 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
         plain = {"gpu": [0, 1], "vision": {"exe": "v"}}
         self.assertIs(vision_env(plain, env), env)          # no cuda_device: the engine's environment, unchanged
-
-    def test_hip_ordinal(self):
-        """#325: on Windows the HIP ordinal setup resolved wins over the config's "gpu" (an iGPU takes HIP's 0)."""
-        from serve.server import child_env
-        self.assertEqual(child_env({"backend": "hip", "gpu": 1})["HIP_VISIBLE_DEVICES"], "1")       # Linux: KFD order
-        self.assertEqual(child_env({"backend": "hip", "hip_ordinal": 1})["HIP_VISIBLE_DEVICES"], "1")
-        self.assertEqual(child_env({"backend": "hip", "gpu": 0, "hip_ordinal": 1})["HIP_VISIBLE_DEVICES"], "1")
-        self.assertEqual(child_env({"backend": "hip", "gpu": [1, 0], "hip_ordinal": 2})["HIP_VISIBLE_DEVICES"],
-                         "1,0")                                          # a layer split keeps its list
-        self.assertEqual(child_env({"backend": "hip", "gpu": 0, "hip_ordinal": "x"})["HIP_VISIBLE_DEVICES"], "0")
-        plain = child_env({"backend": "hip"})
-        self.assertEqual(plain.get("HIP_VISIBLE_DEVICES"), os.environ.get("HIP_VISIBLE_DEVICES"))
-
-
-class HipEnvGuard(unittest.TestCase):
-    """#654: a HIP_PATH that points nowhere and an unwritable TEMP crash the AMD runtime; both are repaired, a healthy
-    environment is not touched."""
-
-    def test_stale_hip_path_dropped(self):
-        import tempfile
-        from serve.server import hip_env_guard
-        with tempfile.TemporaryDirectory() as d:
-            gone = os.path.join(d, "TheRock", "build")
-            env = {"HIP_PATH": gone, "HIP_DEVICE_LIB_PATH": gone, "LLVM_PATH": d}
-            said = hip_env_guard(env, {"log": os.path.join(d, "x.log")})
-            self.assertNotIn("HIP_PATH", env)
-            self.assertNotIn("HIP_DEVICE_LIB_PATH", env)
-            self.assertEqual(env["LLVM_PATH"], d)             # exists: left alone
-            self.assertEqual(len(said), 2)
-
-    def test_unwritable_temp_replaced(self):
-        import tempfile
-        from serve.server import hip_env_guard
-        with tempfile.TemporaryDirectory() as d:
-            nothing = os.path.join(d, "no", "such", "dir")
-            env = {"TEMP": nothing, "TMP": d}
-            hip_env_guard(env, {"log": os.path.join(d, "x.log")})
-            self.assertEqual(env["TMP"], d)                   # writable: untouched
-            self.assertTrue(os.path.samefile(env["TEMP"], os.path.join(d, "tmp")))
-            self.assertTrue(os.path.isdir(env["TEMP"]))
-
-    def test_healthy_untouched(self):
-        import tempfile
-        from serve.server import hip_env_guard
-        with tempfile.TemporaryDirectory() as d:
-            env = {"HIP_PATH": d, "TEMP": d}
-            before = dict(env)
-            self.assertEqual(hip_env_guard(env, {}), [])
-            self.assertEqual(env, before)
-
-    def test_only_for_hip(self):
-        from serve.server import child_env
-        os.environ["HIP_PATH"] = r"Z:\definitely\not\here"
-        try:
-            self.assertEqual(child_env({}).get("HIP_PATH"), os.environ["HIP_PATH"])
-            self.assertNotIn("HIP_PATH", child_env({"backend": "hip"}))
-        finally:
-            del os.environ["HIP_PATH"]
 
 
 class StreamUsageChunk(unittest.TestCase):
@@ -2843,30 +2715,6 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(None, 0), "")
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
 
-
-class DesktopVramNote(unittest.TestCase):
-    """#560 #516: an AMD card on a Linux desktop with little VRAM left after the start gets a recommended reserve."""
-
-    def test_when_it_applies(self):
-        from serve.server import desktop_vram_note
-        note = desktop_vram_note("hip", 624, ["--kv", "int8"], True)
-        self.assertIn("624 MiB of VRAM free", note)
-        self.assertIn("--vram-reserve-mib 3072", note)
-        self.assertIn("2.3 GB less", note)
-
-    def test_when_it_does_not(self):
-        from serve.server import desktop_vram_note
-        self.assertEqual(desktop_vram_note(None, 624, [], True), "")               # NVIDIA
-        self.assertEqual(desktop_vram_note("hip", 624, [], False), "")             # no desktop session
-        self.assertEqual(desktop_vram_note("hip", 2994, [], True), "")             # room left
-        self.assertEqual(desktop_vram_note("hip", None, [], True), "")             # lazy start: no INFO yet
-        self.assertEqual(desktop_vram_note("hip", 900, ["--vram-reserve-mib", "4000"], True), "")   # already raised
-
-    def test_desktop_detection(self):
-        from serve import server
-        with mock.patch.object(server.os, "name", "posix"), mock.patch.object(server.sys, "platform", "linux"):
-            self.assertTrue(server.linux_desktop({"WAYLAND_DISPLAY": "wayland-0"}))
-            self.assertFalse(server.linux_desktop({}))
 
 
 class StartFailureLog(unittest.TestCase):
@@ -5267,98 +5115,6 @@ class ModelAliases(unittest.TestCase):
             httpd.server_close()
 
 
-class AmdTelemetry(unittest.TestCase):
-    """#301: the AMD backend's readings from a fake amdgpu sysfs tree: KFD node -> render node, as setup numbers the
-    cards (the CPU node skipped), and free_vram_mib on HIP."""
-
-    def tree(self, d):
-        nodes = Path(d) / "class/kfd/kfd/topology/nodes"
-        for n, props in ((0, "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\ndrm_render_minor 0\n"),
-                         (1, "simd_count 128\ngfx_target_version 120001\ndrm_render_minor 129\n"),
-                         (2, "simd_count 128\ngfx_target_version 120001\ndrm_render_minor 128\n")):
-            (nodes / str(n)).mkdir(parents=True)
-            (nodes / str(n) / "properties").write_text(props)
-        for minor, used, busy, temp, power in ((129, 2 << 30, 37, 51000, 85000000), (128, 6 << 30, 99, 64000, None)):
-            dev = Path(d) / f"class/drm/renderD{minor}/device"
-            hw = dev / "hwmon" / "hwmon4"
-            hw.mkdir(parents=True)
-            (dev / "gpu_busy_percent").write_text(f"{busy}\n")
-            (dev / "mem_info_vram_used").write_text(f"{used}\n")
-            (dev / "mem_info_vram_total").write_text(f"{32 << 30}\n")
-            (dev / "product_name").write_text("AMD Radeon AI PRO R9700\n")
-            (hw / "temp1_input").write_text(f"{temp}\n")
-            if power is not None:
-                (hw / "power1_average").write_text(f"{power}\n")
-            else:
-                (hw / "power1_input").write_text("120000000\n")
-            (hw / "power1_cap").write_text("300000000\n")
-
-    def test_pcie_link_is_the_narrowest_slowest_hop(self):
-        """#1733: the link is the slowest/narrowest hop between the root port and the card; the bottleneck is only
-        claimed when every hop could be read (pcie_path says how many were)."""
-        from serve import telemetry
-        with tempfile.TemporaryDirectory() as d:
-            hops = []
-            for i, (speed, width) in enumerate((("8.0 GT/s PCIe", "16"), ("8.0 GT/s PCIe", "8"), ("16.0 GT/s PCIe", "16"))):
-                h = Path(d) / f"hop{i}"
-                h.mkdir()
-                (h / "max_link_speed").write_text(speed + "\n")
-                (h / "max_link_width").write_text(width + "\n")
-                hops.append(str(h))
-            (Path(hops[-1]) / "current_link_speed").write_text("16.0 GT/s PCIe\n")
-            (Path(hops[-1]) / "current_link_width").write_text("16\n")
-            a = telemetry.gpu_reader(0, amd=True)
-            a.dev = hops[-1]
-            with mock.patch.object(telemetry._Amd, "_hops", lambda self: hops):
-                self.assertEqual(a.link(), {"pcie_gen": 3, "pcie_gen_max": 3, "pcie_own_gen": 4, "pcie_width": 8,
-                                            "pcie_path": "3/3"})
-            with mock.patch.object(telemetry._Amd, "_hops", lambda self: hops[:2] + [str(Path(d) / "hidden")]):
-                got = a.link()             # an unreadable hop: fall back to the card's own negotiated link
-                self.assertEqual((got["pcie_gen"], got["pcie_width"], got["pcie_path"]), (4, 16, "2/3"))
-            self.assertEqual(telemetry._Amd._gen("32.0 GT/s PCIe"), 5)
-            self.assertIsNone(telemetry._Amd._gen("unknown"))
-            self.assertTrue(telemetry._Amd._bdf("0000:03:00.0"))
-            self.assertFalse(telemetry._Amd._bdf("pci0000:00"))
-
-    def test_readings(self):
-        from serve import telemetry
-        with tempfile.TemporaryDirectory() as d:
-            self.tree(d)
-            with mock.patch.object(telemetry, "SYSFS", d):
-                self.assertTrue(telemetry.amd_device_dir(0).endswith(os.path.join("renderD129", "device")))
-                self.assertTrue(telemetry.amd_device_dir(1).endswith(os.path.join("renderD128", "device")))
-                self.assertIsNone(telemetry.amd_device_dir(2))
-                g = telemetry.gpu_reader(0, amd=True)
-                self.assertTrue(g.ok())
-                self.assertEqual(g.name(), "AMD Radeon AI PRO R9700")
-                self.assertEqual(g.read(), {"util": 37, "mem_used": 2 << 30, "mem_total": 32 << 30, "temp": 51.0,
-                                            "power": 85.0, "power_limit": 300.0, "pcie_gen": None,
-                                            "pcie_gen_max": None, "pcie_own_gen": None, "pcie_width": None,
-                                            "pcie_path": "0/0"})    # #1733: no PCIe files in this fake tree
-                r = telemetry.gpu_reader(1, amd=True).read()
-                self.assertEqual((r["util"], r["temp"], r["power"]), (99, 64.0, 120.0))     # power1_input
-                self.assertEqual(telemetry.free_vram_mib(0, amd=True), 30 << 10)
-                self.assertIsNone(telemetry.free_vram_mib(5, amd=True))
-                t = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True)
-                s = t.sample()
-                self.assertEqual(t.static["gpu_name"], "AMD Radeon AI PRO R9700 + AMD Radeon AI PRO R9700")
-                self.assertEqual((s["gpu_mem_used"], s["gpu_util"], s["gpu_temp"], s["gpu_power"]),
-                                 (8 << 30, 68.0, 64.0, 205.0))
-        with tempfile.TemporaryDirectory() as d:                    # no amdgpu: nothing, and nothing breaks
-            with mock.patch.object(telemetry, "SYSFS", d):
-                self.assertFalse(telemetry.gpu_reader(0, amd=True).ok())
-                self.assertIsNone(telemetry.free_vram_mib(0, amd=True))
-
-    def test_free_vram_on_hip(self):
-        from serve import telemetry
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.backend, svc.gpu_index = "hip", 1
-        with tempfile.TemporaryDirectory() as d:
-            self.tree(d)
-            with mock.patch.object(telemetry, "SYSFS", d):
-                self.assertEqual(svc.free_vram_mib(), 26 << 10)
-
 
 IOREG_FIXTURE = '''
   +-o AGXAcceleratorG13X  <class AGXAcceleratorG13X, id 0x100000428, registered, matched, active, busy 0 (0 ms), retain 41>
@@ -5382,60 +5138,6 @@ IOREG_FIXTURE = '''
 
 WORKING_SET = 26800603136          # bytes; the M1 Max's device in the fixture above
 
-
-class MacTelemetry(unittest.TestCase):
-    """The macOS (Metal backend) reader: IOKit's IOAccelerator nodes and the device's Metal working set."""
-
-    def _reader(self, index=0, text=IOREG_FIXTURE):
-        from serve import telemetry
-        return telemetry._Metal(index, run=lambda: text)
-
-    def test_readings(self):
-        g = self._reader()
-        self.assertTrue(g.ok())
-        self.assertEqual(g.name(), "Apple M1 Max")
-        with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
-            self.assertEqual(g.read(), {"util": 76, "mem_used": 13384105984, "mem_total": WORKING_SET})
-        # the second accelerator is index 1: the older chips' renderer/tiler-only utilization is the fallback
-        g1 = self._reader(1)
-        self.assertTrue(g1.ok())
-        with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
-            self.assertEqual(g1.read()["util"], 3)          # the renderer, the higher of the two
-            self.assertEqual(g1.name(), "Apple M2 Ultra")
-        self.assertFalse(self._reader(5).ok())
-
-    def test_no_registry(self):
-        g = self._reader(text="")
-        self.assertFalse(g.ok())
-        self.assertEqual(g.read(), {})
-        self.assertIsNone(g.name())
-
-    def test_bad_process(self):
-        from serve import telemetry
-        g = telemetry._Metal(0, run=lambda: (_ for _ in ()).throw(OSError("no ioreg")))
-        self.assertFalse(g.ok())
-        self.assertEqual(g.read(), {})
-
-    def test_note_reaches_the_monitor(self):
-        from serve import telemetry
-        t = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
-        try:
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: self._reader()):
-                t2 = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
-                try:
-                    self.assertEqual(t2.static["gpu_name"], "Apple M1 Max")
-                    self.assertIn("powermetrics", t2.static["gpu_note"])
-                    with mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
-                        s = t2.sample()
-                    self.assertEqual(s["gpu_util"], 76)
-                    self.assertEqual(s["gpu_mem_used"], 13384105984)
-                    self.assertEqual(s["gpu_mem_total"], WORKING_SET)
-                    self.assertIsNone(s.get("gpu_temp"))       # no reading without root; the cards show a dash
-                    self.assertIsNone(s.get("gpu_pcie_gen"))
-                finally:
-                    t2.close()
-        finally:
-            t.close()
 
 
 class TelemetryNoDisks(unittest.TestCase):

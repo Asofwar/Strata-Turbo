@@ -849,12 +849,6 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     backend = engine_backend or ("cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
                                  "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
     arch = None
-    if backend == "hip":
-        try:
-            archs = engine_component.hip_archs_present()
-            arch = archs[0] if archs else None
-        except Exception:  # noqa: BLE001
-            arch = None
     return tune_knobs.Context(
         backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used)),
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
@@ -884,8 +878,6 @@ def recheck(session: Session, base_args: list[str], preset: dict[str, Any], *, c
     args = tune_knobs.apply_to_argv(base_args, s.get("args") or {})
     env = dict(s.get("env") or {})
     spec = RequestSet(warmups=1, decodes=3, decode_tokens=200, pp_tokens=4096 if ctx.context_tokens >= 6000 else 1024, long_tokens=0)
-    if ctx.backend == "sycl":
-        spec.pp_tokens = 0                         # the A750's 4K prompt takes a minute: decode only (8.3)
     out: dict[str, Any] = {"verdict": "inconclusive", "request_set": RECHECK_SET_NAME, "notes": []}
 
     def one(a: list[str], e: dict[str, str | None], label: str) -> RunResult:

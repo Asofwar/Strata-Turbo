@@ -47,7 +47,6 @@ def run(fn, *a, **kw):
 class Qwen36Entries(unittest.TestCase):
     def test_pinned_and_hashed(self):
         fam = setup.OWN_PATH_FAMILIES["qwen36"]
-        self.assertIs(setup.PREVIEW_FAMILIES, setup.OWN_PATH_FAMILIES)   # the earlier name still works
         self.assertEqual(setup.HF_REVISIONS[REPO], "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d")
         for key in ("hf", "mmproj_hf"):
             self.assertRegex(fam[key], SHA)
@@ -88,17 +87,14 @@ class InstallOwnPath(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.calls = []
         self.families = {"qwen4exp", "qwen35moe"}
-        self.hip_reader = True
         eng = self.root / "engine"
         self.cfg = {}
 
-        def engine_step(a, gpu, hip, amd, cuda_tk, vision):
+        def engine_step(a, gpu, cuda_tk, vision):
             self.calls.append(("engine", vision))
             if vision != "none":                                   # the image encoder beside the engine
                 eng.mkdir(parents=True, exist_ok=True)
                 (eng / setup.VEXE).write_text("x")
-                if hip and self.hip_reader:                        # an AMD engine package carries the GPU reader too
-                    (eng / setup.HVEXE).write_text("x")
             return self.root / "llama", eng, {"version": "0.1.44"}, ["/libs"], gpu, vision
 
         def write_cfg(path, cfg, source=None, explicit=None):
@@ -121,10 +117,9 @@ class InstallOwnPath(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def install(self, ram=64.0, vram=16.0, hip=False, **kw):
+    def install(self, ram=64.0, vram=16.0, **kw):
         gpu = {"index": 0, "count": 1, "vram_gb": vram, "name": "Test GPU"}
-        return run(setup.install_own_path, args(models_dir=str(self.root / "models"), **kw), "qwen36", gpu, hip, [],
-                   13, [], 8080, ram, None)
+        return run(setup.install_own_path, args(models_dir=str(self.root / "models"), **kw), "qwen36", gpu, 13, [], 8080, ram, None)
 
     def test_installs_the_pinned_file_and_writes_the_config(self):
         rc, out = self.install(model="UD-Q4_K_XL", vision="no")
@@ -225,44 +220,6 @@ class InstallOwnPath(unittest.TestCase):
         self.assertTrue(self.cfg["vision"]["gpu"])
         self.assertIn("kept as you chose", out)
 
-    def test_amd_reads_pictures_on_the_gpu_with_the_cpu_reader_behind_it(self):
-        for win, suffix in ((False, ""), (True, ".exe")):
-            with mock.patch.object(setup, "WIN", win), mock.patch.object(setup, "VEXE", "strata-vision" + suffix),                     mock.patch.object(setup, "HVEXE", "strata-vision-hip" + suffix):
-                rc, out = self.install(model="UD-Q4_K_XL", vram=32.0, hip=True, vision="yes")
-                self.assertEqual(rc, 0, out)
-                v = self.cfg["vision"]
-                self.assertTrue(v["gpu"])
-                self.assertEqual(Path(v["exe"]).name, "strata-vision-hip" + suffix)
-                self.assertEqual(Path(v["cpu_exe"]).name, "strata-vision" + suffix)
-                self.assertIn("--vision", self.cfg["args"])
-                rc, out = self.install(model="UD-Q4_K_XL", vram=32.0, hip=True, vision="cpu")
-                v = self.cfg["vision"]
-                self.assertFalse(v["gpu"])
-                self.assertEqual(Path(v["exe"]).name, "strata-vision" + suffix)
-                self.assertNotIn("cpu_exe", v)
-
-    def test_amd_engine_without_the_gpu_reader_reads_pictures_on_the_cpu(self):
-        self.hip_reader = False
-        with mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "VEXE", "strata-vision"):
-            rc, out = self.install(model="UD-Q4_K_XL", vram=32.0, hip=True, vision="yes")
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(self.cfg["vision"]["gpu"])
-        self.assertNotIn("cpu_exe", self.cfg["vision"])
-        self.assertIn("--vision", self.cfg["args"])
-
-    def test_amd_pictures_are_on_when_nothing_is_asked(self):
-        with mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "VEXE", "strata-vision"),                 mock.patch.object(setup, "HVEXE", "strata-vision-hip"):
-            rc, out = self.install(model="UD-Q4_K_XL", vram=32.0, hip=True)
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(self.cfg["vision"]["gpu"])
-
-    def test_amd_under_24gb_reads_pictures_on_the_cpu_by_default(self):
-        with mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "VEXE", "strata-vision"),                 mock.patch.object(setup, "HVEXE", "strata-vision-hip"):
-            rc, out = self.install(model="UD-Q4_K_XL", vram=16.0, hip=True)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("--vision", self.cfg["args"])
-        self.assertFalse(self.cfg["vision"]["gpu"])
-        self.assertEqual(Path(self.cfg["vision"]["exe"]).name, "strata-vision")
 
     def test_parallel_is_opt_in_and_recommended_where_the_experts_fit(self):
         fam = setup.OWN_PATH_FAMILIES["qwen36"]

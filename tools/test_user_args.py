@@ -175,18 +175,6 @@ class DisplayCards(unittest.TestCase):
         self.assertIs(gpus[1]["drives_display"], True)
         self.assertNotIn("drives_display", gpus[2])                                        # not told: unknown
 
-    def test_amd_by_the_windows_adapter_with_a_desktop(self):
-        amd = {"vendor": "amd", "index": 1, "pci_id": 0x744C}
-        gpus = [{"vendor": "amd", "index": 0, "pci_id": 0x164E}, amd]
-        strata_mcp.mark_display(gpus, {}, ["PCI\\VEN_1002&DEV_164E&SUBSYS_1"])
-        self.assertIs(gpus[0]["drives_display"], True)
-        self.assertIs(amd["drives_display"], False)
-        twins = [{"vendor": "amd", "pci_id": 0x744C}, {"vendor": "amd", "pci_id": 0x744C}]
-        strata_mcp.mark_display(twins, {}, ["PCI\\VEN_1002&DEV_744C"])
-        self.assertNotIn("drives_display", twins[0])                                       # two of one model: not told apart
-        strata_mcp.mark_display(gpus[:1] + [{"vendor": "amd", "pci_id": 0x1}], {}, [])
-        self.assertTrue(True)
-
 
 if __name__ == "__main__":
     unittest.main()
