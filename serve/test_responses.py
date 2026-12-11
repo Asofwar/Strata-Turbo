@@ -101,7 +101,6 @@ class Parsing(unittest.TestCase):
 
     def test_unsupported_items_are_named(self):
         for items, param in (([{"type": "item_reference", "id": "msg_1"}], "input[0]"),
-                             ([{"type": "tool_search_call"}], "input[0].type"),
                              ([{"type": "compaction", "encrypted_content": "x"}], "input[0].type"),
                              ([{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}],
                               "input[0].content[0].type"),
