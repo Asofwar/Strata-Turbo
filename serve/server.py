@@ -4927,9 +4927,12 @@ class Service:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
-                                 recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        def make_parser():
+            return self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+                                   recover=self.tool_call_recovery, declared_only=declared_only,
+                                   deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        parser = make_parser()
+        parser_finished = False         # name_guard: the parser was finished at the stop (a call it held to the end)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -5074,6 +5077,44 @@ class Service:
                     prompt_text = None              # (the conversation's text, read only when a guarded call comes)
                     guard_user = getattr(self._guard_tl, "user_text", "") if self.name_guard else ""
                     guard_on = self.name_guard and gs is None   # (a grammar session follows every token)
+                    held = veto = None
+
+                    def guard_events(evs):
+                        """name_guard: the events of a pass, a guarded call held until it is whole (then sent or vetoed)."""
+                        nonlocal held, veto, prompt_text, reasoning_text, answered
+                        for ev in evs:
+                            if guard_on and ev.kind == "tool_start" and \
+                                    getattr(ev.call, "name", "") in NAME_GUARD_TOOLS:
+                                held = [ev]             # sent once the call is whole and allowed
+                                continue
+                            if held is not None or (guard_on and ev.kind == "tool_call" and
+                                                    getattr(ev.call, "name", "") in NAME_GUARD_TOOLS):
+                                # (a call that arrives whole, not streamed, has sent nothing yet either)
+                                held = (held or []) + [ev]
+                                if ev.kind != "tool_call":
+                                    continue
+                                if prompt_text is None:
+                                    prompt_text = getattr(self._guard_tl, "conv_text", "") or ""
+                                veto = name_guard_reason(ev.call, guard_user, prompt_text, name_seen)
+                                if os.environ.get("STRATA_NAME_GUARD_DEBUG"):
+                                    _cands = [m for v in (ev.call.arguments or {}).values() if isinstance(v, str)
+                                              for m in _FILE_NAME.findall(v)]
+                                    print(f"[strata] name_guard check: {ev.call.name} user={guard_user[:80]!r} "
+                                          f"cands={sorted(set(_cands))[:8]} in_prompt="
+                                          f"{[c for c in set(_cands) if c in prompt_text][:8]} veto={bool(veto)}",
+                                          flush=True)
+                                if veto:
+                                    return
+                                out_evs, held = held, None
+                            else:
+                                out_evs = [ev]
+                            for e2 in out_evs:
+                                if self.reasoning_loop_recovery and e2.kind == "reasoning":
+                                    reasoning_text += e2.text or ""
+                                if e2.kind in ("content", "tool_start", "tool_call"):
+                                    answered = True
+                                yield "event", e2
+
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -5116,6 +5157,10 @@ class Service:
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
+                                    if guard_on and parser.state == "call":
+                                        # name_guard: a call held to the end of the turn (#4701) is whole only now
+                                        parser_finished = True
+                                        yield from guard_events(cut(parser.finish("stop")))
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
@@ -5132,38 +5177,7 @@ class Service:
                                 evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    if guard_on and ev.kind == "tool_start" and \
-                                            getattr(ev.call, "name", "") in NAME_GUARD_TOOLS:
-                                        held = [ev]             # sent once the call is whole and allowed
-                                        continue
-                                    if held is not None or (guard_on and ev.kind == "tool_call" and
-                                                            getattr(ev.call, "name", "") in NAME_GUARD_TOOLS):
-                                        # (a call that arrives whole, not streamed, has sent nothing yet either)
-                                        held = (held or []) + [ev]
-                                        if ev.kind != "tool_call":
-                                            continue
-                                        if prompt_text is None:
-                                            prompt_text = getattr(self._guard_tl, "conv_text", "") or ""
-                                        veto = name_guard_reason(ev.call, guard_user, prompt_text, name_seen)
-                                        if os.environ.get("STRATA_NAME_GUARD_DEBUG"):
-                                            _cands = [m for v in (ev.call.arguments or {}).values() if isinstance(v, str)
-                                                      for m in _FILE_NAME.findall(v)]
-                                            print(f"[strata] name_guard check: {ev.call.name} user={guard_user[:80]!r} "
-                                                  f"cands={sorted(set(_cands))[:8]} in_prompt="
-                                                  f"{[c for c in set(_cands) if c in prompt_text][:8]} veto={bool(veto)}",
-                                                  flush=True)
-                                        if veto:
-                                            break
-                                        out_evs, held = held, None
-                                    else:
-                                        out_evs = [ev]
-                                    for e2 in out_evs:
-                                        if self.reasoning_loop_recovery and e2.kind == "reasoning":
-                                            reasoning_text += e2.text or ""
-                                        if e2.kind in ("content", "tool_start", "tool_call"):
-                                            answered = True
-                                        yield "event", e2
+                                yield from guard_events(evs)
                                 if veto:
                                     break
                                 if evs:
@@ -5263,8 +5277,7 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     detok.push(t)
-                                parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True,
-                                                      recover=self.tool_call_recovery)
+                                parser, parser_finished = make_parser(), False
                                 prompt = list(prompt) + seg + tail_ids + extra
                                 finish = "length"
                                 continue
@@ -5485,7 +5498,7 @@ class Service:
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        for ev in cut(parser.finish(finish)):
+        for ev in ([] if parser_finished else cut(parser.finish(finish))):
             yield "event", ev
         if parser.rescued or parser.refused:
             self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
