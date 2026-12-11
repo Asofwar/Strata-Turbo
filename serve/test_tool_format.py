@@ -21,6 +21,7 @@ from serve import toolformat
 from serve.frontend import ChatTemplate, JsonOutputParser, OutputParser, parser_for_template
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tools" / "qwen4_intake_fixtures"
 GOLDEN = json.loads((ROOT / "serve" / "tool_parser_golden.json").read_text(encoding="utf-8"))
 
 HERMES = """{%- if tools %}<|im_start|>system
