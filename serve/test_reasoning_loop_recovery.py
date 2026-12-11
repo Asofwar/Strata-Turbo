@@ -1,7 +1,7 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, CTX_SLACK,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -221,6 +221,49 @@ class ReasoningLoopRecovery(unittest.TestCase):
         streamed = second[len(ids):-len(tail)]
         self.assertEqual(streamed, self.tok.encode(self.loop)[:len(streamed)])
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+
+    def test_resample_respects_native_context_after_draining(self):
+        tail_token = self.tok.encode('x')
+
+        class ContextCheckingEngine(RecordingEngine):
+            fill_context = False
+
+            def generate(self, ids, max_new, sampling, cancel, **kwargs):
+                if len(ids) + max_new + CTX_SLACK > self.max_context:
+                    raise ValueError('native context would overflow')
+                seen = 0
+                try:
+                    for t in super().generate(ids, max_new, sampling, cancel, **kwargs):
+                        seen += 1
+                        yield t
+                finally:
+                    if len(self.calls) == 1:
+                        drain = max_new - seen if self.fill_context else 12
+                        self.drained = tail_token * drain
+                        self.first_seen = seen
+
+        budget = 16000
+        ids = self.tok.encode('<|im_start|>assistant\n<think>\n', parse_special=True)
+        for fill_context in (False, True):
+            with self.subTest(fill_context=fill_context):
+                engine = ContextCheckingEngine(self.tok, [self.loop, 'Verified.\n</think>\nComplete solution.'])
+                engine.max_context = len(ids) + budget + CTX_SLACK
+                engine.fill_context = fill_context
+                service = Service(engine, self.tok, None)
+                service.reasoning_loop_recovery = 'resample'
+                service.answer_room = False
+                events = list(service.run(ids, True, [], budget, {}, threading.Event()))
+                done = events[-1][1]
+                if fill_context:
+                    self.assertEqual(len(engine.calls), 1)
+                    self.assertEqual(done['finish'], 'length')
+                else:
+                    self.assertEqual(len(engine.calls), 2)
+                    resumed, allowed = engine.calls[1]
+                    self.assertEqual(allowed, budget - engine.first_seen - 12)
+                    self.assertEqual(len(resumed) + allowed + CTX_SLACK, engine.max_context)
+                    self.assertEqual(done['finish'], 'stop')
+                self.assertLessEqual(done['completion_tokens'], budget)
 
     def test_cancel_during_reasoning_does_not_start_recovery(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Unused'])

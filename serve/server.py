@@ -5147,8 +5147,16 @@ class Service:
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}
                         if hold_pass:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
-                        gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
-                            else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
+                        remaining = max_new - n
+                        if prompt is not ids:
+                            # Recovery can splice instructions or append tokens drained after STOP. They occupy
+                            # native context even when they were not counted in the client's completion budget.
+                            remaining = min(remaining, self.engine.max_context - CTX_SLACK - len(prompt))
+                            if remaining < 1:
+                                finish = "length"
+                                break
+                        gen = self.engine.generate(prompt, remaining, pass_sampling, cancel, embeddings=emb) if emb \
+                            else self.engine.generate(prompt, remaining, pass_sampling, cancel)
                         recover_prompt, resample_tail = None, False
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
