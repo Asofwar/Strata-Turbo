@@ -95,11 +95,6 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
         raise SystemExit(f"unknown backend {backend!r}")
     if backend != "cpu" and not archs:
         raise SystemExit(f"a {backend} package needs at least one --arch (sm_86, gfx1201, ...)")
-    if backend == "hip":
-        from strata_control import hipblaslt_tuning
-        problems = hipblaslt_tuning.check_stage(src, archs)
-        if problems:
-            raise SystemExit("refusing to package the AMD engine:\n  " + "\n  ".join(problems))
     entrypoint = entry or ("strata.exe" if target.startswith("windows") else "strata")
     if not (src / entrypoint).is_file():
         raise SystemExit(f"{src / entrypoint} does not exist")

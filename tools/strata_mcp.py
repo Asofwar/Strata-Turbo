@@ -894,8 +894,6 @@ class Strata:
             hw["cpu"] = {"name": name, "cores": os.cpu_count(), "avx2": avx2, "avx512": avx512}
         except Exception:                               # noqa: BLE001
             hw["cpu"] = {"name": platform.processor(), "cores": os.cpu_count()}
-        if sys.platform == "darwin":                    # a Mac: one pool of unified memory, the Metal engine (strata_control/mac_fit.py)
-            return self._mac_hardware(hw)
         nv = []
         try:
             nv = S.gpus() if S else own_nvidia_gpus()
@@ -909,54 +907,17 @@ class Strata:
             except Exception:                           # noqa: BLE001
                 g["problem"] = None
             g["usable"] = g["problem"] is None
-        amd = []
-        try:                                            # Linux: the kernel's KFD topology; Windows: the display adapters' PCI ids + registry (setup.amd_gpus_win)
-            amd = S.amd_gpus() if S else []
-            for g in amd:
-                g["vendor"] = "amd"
-                g["vram_gb"] = round(g["vram_gb"], 1)
-                g["problem"] = S.amd_problem(g)
-                g["usable"] = g["problem"] is None
-        except Exception:                               # noqa: BLE001
-            amd = []
-        if not WIN and not amd and shutil.which("rocm-smi"):
-            amd = rocm_smi_gpus()
-        if any(g.get("usable") for g in nv):
-            for g in amd:                             # a Ryzen's integrated graphics beside an NVIDIA card: the engine runs on the NVIDIA card
-                if g.get("uma") and g.get("usable"):
-                    g["usable"], g["problem"] = False, "integrated graphics: Strata uses the NVIDIA card in this computer"
         try:                                            # does the card drive a display?  (the app keeps less VRAM free on one that does not, #3215)
-            mark_display(nv + amd, nvidia_display_active() if nv else {}, windows_desktop_adapters() if WIN and amd else [])
+            mark_display(nv, nvidia_display_active() if nv else {}, [])
         except Exception:                               # noqa: BLE001 - unknown stays unknown: the app then keeps its safety default
             pass
-        hw["gpus"] = nv + amd
-        self._engine_code(hw)
+        hw["gpus"] = nv
         self._engine_vendor(hw)
         if WIN:
             hw["display_adapters"] = windows_video_controllers()
         hw["nvidia_smi"] = bool(shutil.which("nvidia-smi"))
         return hw
 
-    @staticmethod
-    def _engine_code(hw: dict) -> None:
-        """An AMD card the installed engine package has no code for is not one Strata can run on (the engine would stop on it, #3203): flag it
-        unusable with the plain reason, so the card lists and "Automatic" leave it out.  Only a package that lists its archs speaks here."""
-        amd = [g for g in hw.get("gpus", []) if g.get("vendor") == "amd" and g.get("arch")]
-        if not amd:
-            return
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            eng = rep.get("engine") or {}
-            built = [a for a in eng.get("archs") or [] if str(a).startswith("gfx")]
-            if not rep.get("usable") or eng.get("backend") != "hip" or not built:
-                return
-        except Exception:                               # noqa: BLE001 - never break the hardware page over this
-            return
-        for g in amd:
-            if g["arch"] not in built and g.get("usable") is not False:
-                g["usable"] = False
-                g["problem"] = (ec.no_package_note([g["arch"]]) or f"this Strata engine has no code for {g['arch']} (it is built for {', '.join(built)})")
 
     @staticmethod
     def _engine_vendor(hw: dict) -> None:
@@ -987,113 +948,20 @@ class Strata:
         vendor = hw.get("engine_vendor")
         return [g for g in hw.get("gpus", []) if g.get("usable") and (not vendor or not g.get("vendor") or g.get("vendor") == vendor)]
 
-    # ---- a Mac (Apple Silicon): unified memory, the Metal engine.  The rules are strata_control/mac_fit.py's (the same module
-    # metal/setup_mac.py uses), so the app, the Terminal and a Mac that builds the engine itself judge a model the same way.
-    def mac(self):
-        """strata_control/mac_fit.py, or None when this Strata folder does not carry it."""
-        try:
-            if str(self.src) not in sys.path:
-                sys.path.insert(0, str(self.src))
-            from strata_control import mac_fit
-            return mac_fit
-        except Exception as e:                          # noqa: BLE001
-            log(f"strata_control/mac_fit.py could not be imported ({e})")
-            return None
-
-    def _mac_hardware(self, hw: dict) -> dict:
-        mf = self.mac()
-        info = mf.mac_info() if mf else {"chip": platform.processor() or "Apple silicon", "ram_gb": hw.get("ram_gb") or 0.0,
-                                         "macos": platform.mac_ver()[0], "arm64": platform.machine() == "arm64", "clt": "x"}
-        problems = mf.mac_problems(info, need_compiler=False) if mf else []
-        ram = round(float(info.get("ram_gb") or hw.get("ram_gb") or 0.0), 1)
-        hw["ram_gb"] = ram
-        hw["cpu"] = {"name": info["chip"], "cores": os.cpu_count(), "avx2": None, "avx512": None}
-        # The graphics memory IS the RAM here: vram_gb stays 0 so nothing is counted twice (the pages that fit RAM + VRAM add them up).
-        hw["gpus"] = [{"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "arch": "apple-gpu",
-                       "problem": problems[0] if problems else None, "usable": not problems}]
-        hw["mac"] = {"chip": info["chip"], "macos": info.get("macos"), "unified_gb": ram}
-        hw["nvidia_smi"] = False
-        return hw
-
-    def _mac_sizes(self, models: dict) -> list:
-        """The sizes the app offers on a Mac: the GSQ-RCO files of the Qwen family (two shards, no repack). Unsloth's many-shard files need
-        metal/tools/metal_repack.py, which the Terminal's setup uses; the app does not offer them yet."""
-        mf = self.mac()
-        return [m for m, d in mf.MAC_MODELS.items() if d.get("family", "qwen") == "qwen" and m in models] if mf else []
-
-    def _mac_verdict(self, model: str, ram: float) -> str:
-        mf = self.mac()
-        if ram < mf.MIN_STREAM_RAM_GB:
-            return "does not fit"
-        if not mf.streams(model, ram):
-            return "fits"
-        speed = mf.STREAM_MEASURED.get(model)
-        if speed:
-            return (f"part of its experts in memory, the rest read from the SSD (slower: {speed} measured on a 32 GB Mac mini)")
-        return "slow here: part of its experts read from the SSD (slower, not measured on a Mac of this size)"
-
-    def _mac_recommend(self, hw: dict, models: dict, families: dict) -> dict:
-        mf = self.mac()
-        ram = float(hw.get("ram_gb") or 0)
-        usable = [g for g in hw.get("gpus", []) if g.get("usable")]
-        if not mf or not usable:
-            why = (hw.get("gpus") or [{}])[0].get("problem") or "this Mac cannot run the Metal engine"
-            return {"family": None, "model": None, "why": why}
-        if ram < mf.MIN_STREAM_RAM_GB:
-            return {"family": None, "model": None,
-                    "why": f"{ram:.0f} GB of unified memory: Strata needs {mf.MIN_STREAM_RAM_GB:.0f} GB or more on a Mac (32 GB or more is what it was tested on)"}
-        model, notes = mf.recommend_model(ram)
-        notes = [n for n in notes if "UD-Q4_K_XL" not in n]          # the app does not offer the Unsloth files yet
-        if model not in self._mac_sizes(models):
-            model = "Q2_0"
-        if mf.streams(model, ram):
-            speed = mf.STREAM_MEASURED.get(model)
-            why = (f"{ram:.0f} GB of unified memory: no size fits whole, so {model}'s experts are read from the SSD as it answers"
-                   + (f" ({speed} measured on a 32 GB Mac mini)" if speed else ""))
-        else:
-            why = f"{ram:.0f} GB of unified memory: {model} stays in memory (the best size that does)"
-        ctx = mf.recommend_context(ram)
-        return {"family": "qwen", "model": model, "title": families["qwen"]["title"] + " " + model, "context": ctx,
-                "backend": "metal", "gpu": {k: usable[0].get(k) for k in ("index", "name", "vram_gb")},
-                "download_gb": models[model]["download_gb"], "why": why, "notes": notes,
-                "setup_command": f"./setup.sh --setup --yes --family qwen --model {model} --context {ctx}"}
-
-    def _mac_model_table(self, hw: dict) -> list:
-        models, families, _ctx, _src = self.tables()
-        ram = float(hw.get("ram_gb") or 0)
-        have = {c.stem[len("strata-"):] for c in self.configs()}
-        fd = families["qwen"]
-        sizes = []
-        for m in self._mac_sizes(models):
-            d = models[m]
-            tag = (fd.get("tag", "") + m).lower()
-            sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"], "experimental": False,
-                          "images": d.get("vision", fd.get("vision", True)) is not False,   # the Mac engine carries the picture reader (Metal)
-                          "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
-                          "memory_gb": round(float(d.get("arena_gb") or d["ram_gb"]) + 1.0, 1),
-                          "on_this_pc": self._mac_verdict(m, ram) if ram else None, "installed": tag in have, "id": tag})
-        return [{"family": "qwen", "title": fd["title"], "about": fd.get("about"), "experimental": False,
-                 "images": any(x["images"] for x in sizes), "sizes": sizes}]
-
     def recommend(self, hw: dict) -> dict:
         """setup.py's own rules: the size it preselects (IQ3_XXS from 60 GB of RAM, else the first, Q2_0), the
         Coder below the full model's RAM (setup's RAM table), the low-RAM mode when the GPU makes up for the RAM, and
         the context it preselects for the card's VRAM (32K under 14 GB, 64K under 20 GB, else 128K)."""
         models, families, _ctx, _src = self.tables()
-        if hw.get("mac"):
-            return self._mac_recommend(hw, models, families)
         S = self.setup_module()
         usable = self.engine_gpus(hw)
         ram = hw.get("ram_gb") or 0
         if not usable:
-            why = ("no NVIDIA RTX 20-series-or-newer GPU found (nvidia-smi did not list one)"
-                   + ("; the AMD graphics in this PC is not a card Strata supports (an RX 7000 or 9000 series card, or a Ryzen AI Max, is needed)" if WIN and any(
-                       "amd" in str(a.get("name", "")).lower() or "radeon" in str(a.get("name", "")).lower()
-                       for a in hw.get("display_adapters", [])) else ""))
+            why = "no NVIDIA RTX 20-series-or-newer GPU found (nvidia-smi did not list one)"
             return {"family": None, "model": None, "why": why}
         best = max(usable, key=lambda g: (round(g["vram_gb"]), -g.get("index", 0)))
         vram = best["vram_gb"]
-        backend = "hip" if best.get("vendor") == "amd" else "cuda"
+        backend = "cuda"
 
         def low_fits(m):
             try:
@@ -1103,7 +971,7 @@ class Strata:
         notes = []
         # 0.2.0, the owner's memory tiers (README "The other sizes"; setup.py MEMORY_TIERS holds the same floors): RAM + VRAM
         # together.  An APU's shared memory is the RAM itself, so only its BIOS carve-out counts as VRAM.
-        tvram = float(best.get("dedicated_gb", 0.0)) if best.get("uma") else float(vram)
+        tvram = float(vram)
         tier = next(((f, n) for lo, f, n in MEMORY_TIERS if ram + tvram >= lo), None)
         if tier and tier[1] in models and tier[0] in families:
             fam, model = tier
@@ -1111,7 +979,7 @@ class Strata:
             if model == "IQ2_XS":
                 why = (f"{total}, the 40 GB tier: Swift 1.5's IQ2_XS (thinks for a shorter time)"
                        + ("; Gyro-M (35 GB) is the other choice there, close to IQ3_XXS in quality but 17-21% slower at "
-                          "writing answers than Q2_0" if "Gyro-M" in models and best.get("vendor") in ("nvidia", "amd") else ""))
+                          "writing answers than Q2_0" if "Gyro-M" in models and best.get("vendor") == "nvidia" else ""))
             elif model == "IQ3_XXS":
                 why = f"{total}, the 48 GB tier: IQ3_XXS (better quality, slower)"
             else:
@@ -1145,17 +1013,13 @@ class Strata:
         if hw.get("cpu", {}).get("avx2") is False:      # #623: a warning, not a stop (setup compiles for it)
             notes.append("this CPU has no AVX2: EXPERIMENTAL and slow - setup compiles the engine on this PC for the "
                          "older CPU (10-20 minutes), and the CPU's share of the experts runs a few times slower")
-        if backend == "hip":
-            notes.append("AMD (experimental): pictures are on; the reader runs on the CPU under 24 GB of VRAM and on the GPU from 24 GB")
         cmd = (("START-HERE.bat --setup" if WIN else "./setup.sh --setup") +
-               f" --yes --family {fam} --model {model} --context {ctx}" + (" --backend hip" if backend == "hip" else ""))
+               f" --yes --family {fam} --model {model} --context {ctx}" + (""))
         return {"family": fam, "model": model, "title": families[fam]["title"] + " " + model, "context": ctx,
                 "backend": backend, "gpu": {k: best.get(k) for k in ("index", "name", "vram_gb")},
                 "download_gb": models[model]["download_gb"], "why": why, "notes": notes, "setup_command": cmd}
 
     def model_table(self, hw: dict | None) -> list:
-        if (hw or {}).get("mac"):
-            return self._mac_model_table(hw)
         models, families, _ctx, _src = self.tables()
         S = self.setup_module()
         ram = (hw or {}).get("ram_gb")
@@ -1551,31 +1415,14 @@ def nvidia_display_active() -> dict:
     return found
 
 
-def windows_desktop_adapters() -> list:
-    """The PNPDeviceIDs of the Windows display adapters that have a desktop resolution (a monitor is attached to them)."""
-    out = []
-    for line in run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                           "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.CurrentHorizontalResolution }"]
-                          ).splitlines():
-        pnp, _, res = line.strip().rpartition("|")
-        if pnp and res.strip().isdigit() and int(res) > 0:
-            out.append(pnp)
-    return out
-
 
 def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list) -> None:
     """Sets g["drives_display"] (True / False) on the cards that can be told, from nvidia-smi (NVIDIA) and the Windows adapters that have a desktop
     resolution (AMD and Intel, matched by PCI device id; two cards of one model are not told apart: left unknown).  A card left without the key is
     unknown, and the app treats an unknown card as one that drives a display."""
-    desk = [str(p).upper() for p in desktop_pnp]
     for g in gpus:
         if g.get("vendor") == "nvidia" and g.get("index") in nvidia_active:
             g["drives_display"] = nvidia_active[g["index"]]
-        elif g.get("vendor") == "amd" and isinstance(g.get("pci_id"), int) and desktop_pnp is not None and desktop_pnp:
-            tag = f"DEV_{g['pci_id']:04X}"
-            twins = [x for x in gpus if x.get("vendor") == "amd" and x.get("pci_id") == g["pci_id"]]
-            if len(twins) == 1:
-                g["drives_display"] = any(tag in p and "VEN_1002" in p for p in desk)
 
 
 def windows_video_controllers() -> list:
@@ -1588,25 +1435,6 @@ def windows_video_controllers() -> list:
     d = [d] if isinstance(d, dict) else d
     return [{"name": x.get("Name"), "driver": x.get("DriverVersion")} for x in d if isinstance(x, dict)]
 
-
-def rocm_smi_gpus() -> list:
-    s = run_quiet(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"])
-    try:
-        d = json.loads(s)
-    except ValueError:
-        return []
-    out = []
-    for i, (card, v) in enumerate(sorted(d.items())):
-        if not isinstance(v, dict) or not card.lower().startswith("card"):
-            continue
-        total = next((v[k] for k in v if "total" in k.lower() and "vram" in k.lower()), 0)
-        try:
-            vram = int(total) / 2**30
-        except (TypeError, ValueError):
-            vram = 0.0
-        out.append({"index": i, "name": v.get("Card Series") or v.get("Card SKU") or card, "vram_gb": round(vram, 1),
-                    "vendor": "amd", "usable": None, "problem": "listed by rocm-smi (setup checks the card itself)"})
-    return out
 
 
 # ------------------------------------------------------------------------------------------------ the tools
@@ -1669,7 +1497,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                                         f"{', '.join(str(c) for c in contexts)}"},
              "vision": {"type": "string", "enum": ["no", "yes", "gpu", "cpu"],
                         "description": "let the model read images (~0.9 GB more download). Default yes where the model can "
-                                       "read them (not on a Mac): yes = the best reader for this card (the CPU "
+                                       "read them: yes = the best reader for this card (the CPU "
                                        "under 24 GB of VRAM, the GPU from 24 GB, any make), gpu / cpu = that "
                                        "reader, no = text only"},
              "kv": {"type": "string", "enum": ["int8", "q4_0", "k8v4"],
@@ -1678,8 +1506,6 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                      "description": "one GPU, as nvidia-smi numbers them (default: the one with the most VRAM)"},
              "gpus": {"type": "string", "pattern": GPUS_PATTERN, "maxLength": 40,
                       "description": "several GPUs sharing the model: '0,2' or 'all' (experimental)"},
-             "backend": {"type": "string", "enum": ["auto", "cuda", "hip"],
-                         "description": "auto (default), cuda = NVIDIA, hip = AMD on Linux (experimental)"},
              "low_ram": {"type": "string", "enum": ["auto", "on", "off", "resident", "mmap"],
                          "description": "setup's low-RAM mode (default auto)"},
              "port": {**port, "description": "the port the model will listen on (default 8080)"},
@@ -1900,7 +1726,7 @@ class Tools:
         return p
 
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
-                       backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
+                       low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
                        gguf_dir=None) -> dict:
         s = self.s
         with s.lock:
@@ -1925,7 +1751,7 @@ class Tools:
                                       if job.get("download") else ""),
                         "install": job, "follow": "call strata_install again for progress, or strata_logs "
                                                   "source=setup for the full output"}
-            given = [x for x in (family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir)
+            given = [x for x in (family, model, context, vision, kv, gpu, gpus, low_ram, port, data_dir)
                      if x is not None]
             if job and not given and not confirm:
                 return {"summary": f"the last install {job['result']}" + (f": {job['error']}" if job.get("error") else ""),
@@ -1933,7 +1759,7 @@ class Tools:
                         "next": "strata_start" if job.get("exit_code") == 0 else
                                 "fix the problem above and call strata_install again with confirm=true (finished "
                                 "steps are skipped)"}
-            plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, backend, low_ram, port,
+            plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, low_ram, port,
                                            data_dir, gguf_dir)
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
@@ -1948,7 +1774,7 @@ class Tools:
                 raise ToolError(plan["disk_short"])
             return self.launch_install(plan, args)
 
-    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None):
+    def install_plan(self, family, model, context, vision, kv, gpu, gpus, low_ram, port, data_dir, gguf_dir=None):
         s = self.s
         models, families, contexts, _src = s.tables()
         if gpu is not None and gpus is not None:
@@ -1976,12 +1802,6 @@ class Tools:
         if model not in sizes:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")
         md = s.own_size(family, model) or models[model]   # Qwen3.6-35B-A3B: its sizes are not in setup's MODELS
-        mac = bool(hw.get("mac"))
-        if mac:                                         # a Mac: no card to pick, no KV choice, no RAM mode: unified memory decides
-            if rec.get("model") is None and model is not None and s.mac() and hw.get("ram_gb", 0) < s.mac().MIN_STREAM_RAM_GB:
-                raise ToolError(f"{model} does not fit this Mac: {rec['why']}")
-            gpu = gpus = kv = low_ram = None
-            context = context or (s.mac().recommend_context(hw.get("ram_gb") or 0) if s.mac() else 32768)
         if context is None:
             usable = s.engine_gpus(hw)
             vram = max((g["vram_gb"] for g in usable), default=12)
@@ -1993,7 +1813,7 @@ class Tools:
             raise ToolError(f"images are not available with {families[family]['title']} {model} yet: use vision=no")
         if vision is None:
             # owner rule (2026-10-18): pictures are on by default wherever the model can read them and the engine has a reader; setup picks
-            # the reader (strata_control/vision_reader.py: the CPU under 24 GB, the GPU from 24 GB, every make of card; a Mac reads on its GPU).
+            # the reader (strata_control/vision_reader.py: the CPU under 24 GB, the GPU from 24 GB, every make of card).
             can_read = md.get("vision", families[family].get("vision")) is not False
             vision = "yes" if can_read else "no"
         target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
@@ -2022,8 +1842,6 @@ class Tools:
             if not local.is_absolute() or not local.is_dir() or ".." in local.parts:
                 raise ToolError("gguf_dir must be an existing absolute folder")
             args += ["--gguf-dir", str(local)]
-        if backend in ("cuda", "hip"):
-            args += ["--backend", backend]
         fit = None
         ram = hw.get("ram_gb")
         if ram is not None:

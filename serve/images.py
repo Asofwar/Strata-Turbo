@@ -331,8 +331,6 @@ def resolve_policy(svc, gen: ImageGen, need: int) -> str:
         return "keep"
     if gen.policy != "auto":
         return gen.policy
-    if gen.cfg.get("uma"):
-        return "keep"                         # an APU: the image job and the engine share the RAM either way
     free = svc.free_vram_mib()
     if free is None or free >= need:
         return "keep"

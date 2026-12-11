@@ -121,9 +121,6 @@ def ram_bytes() -> int | None:
                 return int(line.split()[1]) * 1024
     except OSError:
         pass
-    if sys.platform == "darwin":
-        out = run_cmd(["sysctl", "-n", "hw.memsize"]).strip()
-        return int(out) if out.isdigit() else None
     return None
 
 
@@ -134,10 +131,6 @@ def cpu_name() -> str | None:
                 return line.split(":", 1)[1].strip()
     except OSError:
         pass
-    if sys.platform == "darwin":
-        out = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
-        if out:
-            return out
     if os.name == "nt":
         out = powershell("(Get-CimInstance Win32_Processor | Select-Object -First 1).Name").strip()
         if out:
@@ -192,11 +185,6 @@ def other_gpus() -> tuple[list[dict], str | None]:
             driver = next((c.get("driver") for c in found if c.get("driver")), None)
         except Exception:                               # noqa: BLE001 - a report without the card's name is still a report
             pass
-    elif sys.platform == "darwin":
-        chip = cpu_name()
-        if chip:
-            cards = [{"device_index": 0, "name": chip, "memory_bytes": ram_bytes(), "memory_kind": "shared",
-                      "power_limit_w": None}]
     return cards, driver
 
 
@@ -303,8 +291,6 @@ def hardware(why: Why, *, selected: list[int], served_gpu: str | None, model_dir
 def os_info() -> dict:
     if os.name == "nt":
         return {"name": "Windows", "version": platform.version()}
-    if sys.platform == "darwin":
-        return {"name": "macOS", "version": platform.mac_ver()[0] or platform.release()}
     name = None
     try:
         for line in Path("/etc/os-release").read_text().splitlines():
@@ -333,8 +319,6 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
     runtime = []
     if machine.get("cuda"):
         runtime.append({"name": "cuda", "version": machine["cuda"]})
-    if sys.platform == "darwin":
-        runtime.append({"name": "metal", "version": platform.mac_ver()[0] or platform.release()})
     drivers = [{"name": "gpu-driver", "version": machine["driver"]}] if machine.get("driver") else []
     block = {"os": os_info(), "drivers": drivers or None, "runtime": runtime or None,
              "strata_commit": commit, "engine_version": engine_version,

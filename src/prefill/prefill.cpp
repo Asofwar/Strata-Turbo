@@ -115,16 +115,6 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
 }  // namespace strata::prefill::fused
 #endif
 
-#if defined(STRATA_GPU_METAL)
-// The Metal backend reads a prompt through its decode window (metal/src/engine/window.cpp): init keeps the chunk, run
-// hands over, draft_kv declines (the MTP hook reads the window's rows itself).
-namespace strata::metal_engine {
-bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells, std::string& err);
-bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
-                const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
-}  // namespace strata::metal_engine
-#endif
-
 namespace strata::prefill {
 namespace {
 
@@ -314,12 +304,6 @@ inline int ring_budget_slots() {
 }
 inline int ring_slots(size_t T) {
     const char* v = std::getenv("STRATA_PREFILL_RING");
-#if defined(STRATA_USE_HIP)
-    // S6: with the matrix-core attention (the gfx12 default since 148-amd; STRATA_HIP_WMMA=1 or auto elsewhere / forced, on a card that
-    // has it) a 96-slot ring: measured with it, 9070 XT 4K prompts 718 -> 1,211 tok/s (16K 1,949 -> 2,032), R9700 4K 2,426 -> 2,483 (16K the same)
-    static const bool wmma = strata::kernels::qsa_prompt_attn_matrix_cores_requested();
-    if (!v && g_ring_override <= 0 && wmma) return (int64_t) T >= stream_all_min() ? 96 : STAGE;
-#endif
     // the byte budget as this pack's slots: 1024 fused / 384 not on Q2_0, fewer on a pack with bigger blobs.  The
     // unpinned arm stays a slot count (96): it was measured where the host copies are the limit, and there the ring
     // is not what is competing for VRAM.
@@ -452,11 +436,7 @@ inline bool hc_upmix() {
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
 // apart, so short chunks keep the default pair
 inline int64_t hc_upmix_min_t() {
-#if defined(__HIPCC__)
-    return 0;
-#else
     return 33;
-#endif
 }
 inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write + control vector + the next half's norm in one pass
@@ -1166,9 +1146,6 @@ struct MmqPlan {
 // q8_1, so the answers differ from the default).  Only when EVERY visible CUDA card is compute capability 7.0 or
 // newer: the tiles need tensor cores, and a Volta + Pascal rig (one process, one decision) keeps MMQ.
 bool pf_wmma() {
-#if defined(__HIPCC__)
-    return false;
-#else
     static const bool on = [] {
         const char* e = std::getenv("STRATA_PF_WMMA");
         if (e == nullptr || e[0] != '1') return false;
@@ -1181,7 +1158,6 @@ bool pf_wmma() {
         return true;
     }();
     return on;
-#endif
 }
 const MmqPlan& mmq_plan();
 bool mmq_group_ok() { return mmq_plan().any && MMQ_GROUP <= mmq::kGatherGroupMax; }
@@ -1352,65 +1328,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
 void warm_gemm_libraries(int device) {
     static const bool off = [] { const char* e = std::getenv("STRATA_PREFILL_WARM"); return e != nullptr && e[0] == '0'; }();
     if (off) return;
-#if defined(STRATA_USE_HIP)
-    // #3204: not when the process sees cards of more than one architecture (gfx1151 + gfx1201: prompts -25%); see
-    // warm_policy.hpp.  STRATA_PREFILL_WARM=1 asks for it anyway.
-    static const bool arch_ok = [] {
-        std::vector<std::string> archs;
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess) { (void) cudaGetLastError(); return true; }
-        for (int i = 0; i < n && i < 32; ++i) {
-            cudaDeviceProp p{};
-            if (cudaGetDeviceProperties(&p, i) == cudaSuccess) archs.emplace_back(p.gcnArchName);
-            else (void) cudaGetLastError();
-        }
-        const bool wanted = warm_gemm_wanted(archs, std::getenv("STRATA_PREFILL_WARM"));
-        if (!wanted)
-            std::fprintf(stderr, "strata prefill: no hipBLAS warm-up: the cards are of more than one architecture "
-                                 "(it slows prompts there, #3204); the first prompt loads the libraries (STRATA_PREFILL_WARM=1 asks for it)\n");
-        return wanted;
-    }();
-    if (!arch_ok) return;
-    static std::mutex mu;
-    static unsigned done_mask = 0;   // per device: each card loads its own code objects
-    if (device < 0 || device >= 32) return;
-    std::lock_guard<std::mutex> lk(mu);
-    if (done_mask & (1u << device)) return;
-    done_mask |= 1u << device;
-    int prev = 0;
-    if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    const auto t0 = std::chrono::steady_clock::now();
-    constexpr int64_t T = 64, Nn = 64, K = 320;
-    uint16_t *x = nullptr, *w = nullptr;
-    float* y = nullptr;
-    cudaStream_t st = nullptr;
-    bool ok = cudaStreamCreate(&st) == cudaSuccess && cudaMalloc((void**) &x, (size_t) T * K * 2) == cudaSuccess &&
-              cudaMalloc((void**) &w, (size_t) Nn * K * 2) == cudaSuccess && cudaMalloc((void**) &y, (size_t) T * Nn * 4) == cudaSuccess;
-    if (ok) {
-        Gemm gm;
-        std::string err;
-        ok = gm.init((void*) st, T * K, err);
-        if (ok) {
-            cudaMemsetAsync(x, 0, (size_t) T * K * 2, st);
-            cudaMemsetAsync(w, 0, (size_t) Nn * K * 2, st);
-            gm.bf16(x, w, y, T, Nn, K);
-            gm.f16(x, w, y, T, Nn, K);
-            cudaStreamSynchronize(st);
-        }
-    }
-    (void) cudaGetLastError();
-    if (x) cudaFree(x);
-    if (w) cudaFree(w);
-    if (y) cudaFree(y);
-    if (st) cudaStreamDestroy(st);
-    if (prev != device) cudaSetDevice(prev);
-    if (ok)
-        std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
-                     device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-#else
     (void) device;
-#endif
 }
 
 bool Prefill::supports(const core::ModelGeometry& g) {
@@ -1420,9 +1338,6 @@ bool Prefill::supports(const core::ModelGeometry& g) {
     // its sizes must be at most those; the GDN kernels have instances for 48 and 32 value heads over 16 key heads.
     // Without an indexer the prompt attention is the tensor-core kernel's dense mode: NVIDIA sm_75+ (elsewhere the
     // prompt is read through the decode windows)
-#if defined(STRATA_USE_HIP)
-    if (!g.has_indexer()) return false;
-#else
     if (!g.has_indexer()) {
         int dev = 0, major = 0, minor = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -1431,7 +1346,6 @@ bool Prefill::supports(const core::ModelGeometry& g) {
             return false;
         }
     }
-#endif
     return !g.has_hyper_connections() && !g.has_ple() && g.n_embd <= N && g.n_embd % 256 == 0 && g.n_expert >= 1 && g.n_expert <= NE &&
            g.n_expert_used >= 1 && g.n_expert_used <= K && g.n_ff <= 640 && g.ssm_k_heads == 16 &&
            (g.ssm_v_heads == 48 || g.ssm_v_heads == 32) && g.ssm_conv_channels <= C && g.ssm_value_dim <= ZV &&
@@ -1442,12 +1356,6 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, bool borrow_spill) {
     Impl& m = *impl_;
-#if defined(STRATA_GPU_METAL)
-    (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
-    (void) borrow_bytes;
-    m.T = chunk > 0 ? chunk : 1;
-    return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
-#endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
     if (!supports(g) || ss.k != g.n_expert_used) {
@@ -1792,11 +1700,6 @@ int64_t Prefill::chunk() const { return impl_->T; }
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;
-#if defined(STRATA_GPU_METAL)
-    (void) m; (void) mtp; (void) R_rows; (void) next_tokens; (void) n; (void) cell0; (void) err;
-    if (why) *why = "the Metal window feeds the draft layer itself";
-    return false;
-#endif
     const core::OnDevice on_device(m.device);   // the stage's own GPU current (a layer split's drafter: the last stage)
     auto decline = [&](const char* reason) { if (why != nullptr) *why = reason; return false; };
     if (m.g == nullptr || !m.g->has_hyper_connections())   // Flash-Next's draft layer only: the caller's mtp.prefill reads it
@@ -2496,7 +2399,6 @@ int64_t Prefill::ring_max_slots() {
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (applies && cpu_share_explicit() < 0.0 && (by_default || cpu_share_explicit() == -1.0) && core::deterministic()) {
         static bool said = false;
         if (!said)
@@ -2509,9 +2411,6 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
                              "takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, "
                              "mean KL ~0.004). STRATA_PREFILL_CPU_SHARE=0 turns it off.\n");
     }
-#else
-    (void) by_default;
-#endif
     if (applies && cpu_share_on()) g_stream_min_share = cpu_share_max();
 }
 
@@ -3413,11 +3312,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // - no kernel writes host memory over PCIe.  The bytes every reader sees are the same (the staged
                     // first block is complete; past the chunk's last cell nothing is read until a later append writes
                     // it).  CUDA: never.
-#if defined(STRATA_USE_HIP)
-                    static const bool kv_host_dma = [] { const char* e = std::getenv("STRATA_KV_HOST_DMA"); return e && e[0] == '1'; }();
-#else
                     constexpr bool kv_host_dma = false;
-#endif
                     const bool host_by_dma = staged && kv_host_dma;
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
@@ -5310,16 +5205,6 @@ bool Prefill::reserve_uploads(int64_t T) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    {
-        const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = strata::metal_engine::prompt_run(tokens, n, pos0, embd_rows, on_chunk, err);
-        stats_.tokens += n;
-        stats_.chunks += 1;
-        stats_.ms_total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return ok;
-    }
-#endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
 
     std::string drain_err;

@@ -12,10 +12,8 @@
 #include "strata/prefill/gdn_chunk.hpp"
 
 #include <cuda_runtime.h>
-#if !defined(__HIPCC__)
 #include <cuda_fp16.h>
 #include <mma.h>
-#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -223,7 +221,6 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
 //
 // Precision: the FP16 staging is the reference's "f32 -> f16 暂存" (10-bit mantissa on the operands);
 // accumulations, the solve and the state are f32.  FP32-level, not bit-exact - see gdn_chunk_parity.
-#if !defined(__HIPCC__)
 
 __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__ state, float* __restrict__ oc,
                                                              const float* __restrict__ h,
@@ -442,7 +439,6 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     }
 #endif
 }
-#endif  // !HIPCC
 
 // The grow-only workspace, one per (thread, device): a layer split runs the chunked recurrence on more than
 // one card, and each card's pointers are only valid on that card - a single per-thread buffer would hand a
@@ -521,7 +517,7 @@ int gdn_chunk_cc() {
 }  // namespace
 
 bool gdn_chunk_available() {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(STRATA_EXPERIMENTAL_SM60)
     return false;  // the chunked path is compiled and dispatched only in the Volta experimental build
 #else
     return gdn_chunk_cc() == 70;
@@ -530,11 +526,6 @@ bool gdn_chunk_available() {
 
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream) {
-#if defined(__HIPCC__)
-    (void) state; (void) h; (void) gate; (void) beta; (void) oc; (void) T; (void) stream;
-    std::fprintf(stderr, "gdn_chunk_recurrence: not built for HIP\n");
-    std::exit(1);
-#else
     if (T <= 0) return;
     const int64_t T64 = T - T % CH;
     if (T64 <= 0) return;
@@ -549,11 +540,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaGetLastError();
         dev = 0;
     }
-#if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
-#else
-    const bool wmma_ok = false;
-#endif
     // The shared-memory opt-in is a property of the DEVICE's context, not the process: a layer split runs
     // this call on more than one card, and each card needs its own cudaFuncSetAttribute before that card's
     // past-48KB launches (a process-global std::call_once left the second card at the 48 KB default, and its
@@ -630,7 +617,6 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaEventDestroy(pe0);
         cudaEventDestroy(pe1);
     }
-#endif
 }
 
 }  // namespace strata::prefill

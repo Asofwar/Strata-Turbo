@@ -627,16 +627,16 @@ class Helpers(unittest.TestCase):
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}],
                                           "cpu": {"avx2": True}}
         s.disk_free = lambda p: 1000.0
-        plan, args = M.Tools(s).install_plan("qwen36", "UD-Q4_K_XL", 32768, "yes", "int8", None, None, None, "auto", None, None)
+        plan, args = M.Tools(s).install_plan("qwen36", "UD-Q4_K_XL", 32768, "yes", "int8", None, None, "auto", None, None)
         self.assertEqual((plan["title"], plan["download_gb"], plan["family"]), ("Qwen3.6-35B-A3B UD-Q4_K_XL", 22.9, "qwen36"))
         self.assertEqual(args[:10], ["--yes", "--no-start", "--family", "qwen36", "--model", "UD-Q4_K_XL", "--context", "32768",
                                      "--vision", "yes"])
         for flag in ("--kv", "--low-ram", "--experimental-speed-projection"):      # Flash-Next settings: setup would only warn
             self.assertNotIn(flag, args)
-        plan, _a = M.Tools(s).install_plan("qwen36", None, 32768, "no", None, None, None, None, None, None, None)
+        plan, _a = M.Tools(s).install_plan("qwen36", None, 32768, "no", None, None, None, None, None, None)
         self.assertEqual(plan["model"], "UD-Q4_K_XL")
         with self.assertRaises(M.ToolError):
-            M.Tools(s).install_plan("qwen36", "IQ3_S", 32768, "no", None, None, None, None, None, None, None)
+            M.Tools(s).install_plan("qwen36", "IQ3_S", 32768, "no", None, None, None, None, None, None)
 
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
@@ -717,19 +717,19 @@ class MacCatalog(unittest.TestCase):
         s.hardware = lambda fresh=False: hw
         s.disk_free = lambda p: 1000.0
         with tempfile.TemporaryDirectory() as own:
-            plan, args = M.Tools(s).install_plan("qwen", "Q2_0", None, "no", "int8", 0, None, None, "auto", None, None, own)
+            plan, args = M.Tools(s).install_plan("qwen", "Q2_0", None, "no", "int8", 0, None, "auto", None, None, own)
         self.assertEqual(plan["context"], 32768)
         self.assertEqual(args[:9], ["--yes", "--no-start", "--family", "qwen", "--model", "Q2_0", "--context", "32768", "--vision"])
         for flag in ("--kv", "--gpu", "--gpus", "--low-ram", "--backend"):
             self.assertNotIn(flag, args)
         self.assertIn("--gguf-dir", args)
         with tempfile.TemporaryDirectory() as own:      # nothing said about pictures: on, as everywhere (the Mac's reader is the Metal one)
-            _plan, args = M.Tools(s).install_plan("qwen", "Q2_0", None, None, "int8", 0, None, None, "auto", None, None, own)
+            _plan, args = M.Tools(s).install_plan("qwen", "Q2_0", None, None, "int8", 0, None, "auto", None, None, own)
         self.assertEqual(args[args.index("--vision") + 1], "yes")
         with self.assertRaises(M.ToolError):
             s2, hw2 = self.hw(8)
             s2.hardware = lambda fresh=False: hw2
-            M.Tools(s2).install_plan(None, None, None, None, None, None, None, None, None, None, None)
+            M.Tools(s2).install_plan(None, None, None, None, None, None, None, None, None, None)
 
     def test_a_pc_is_unchanged(self):
         s = M.Strata(HERE.parent)

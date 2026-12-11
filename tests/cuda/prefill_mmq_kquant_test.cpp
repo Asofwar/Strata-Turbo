@@ -3,7 +3,7 @@
 // quantized by ggml's own
 // reference quantizers, against a double-precision product of ggml's dequantized weights.  MMQ rounds the activations
 // to q8_1 by design, so this is a screen for layout, stride, expert-bound and row-id errors (the bounds of
-// tests/hip/prefill_mmq_parity.cpp), not a bit-exactness test.  Several experts per product, permuted rows, an
+// the former HIP MMQ parity test), not a bit-exactness test.  Several experts per product, permuted rows, an
 // all-zero row.  The MMQ path covers gate/up Q4_K / Q5_K / Q6_K and down Q5_1 / Q8_0 (UD-Q4_K_XL / UD-Q6_K_XL).
 #include "strata/prefill/moe_mmq.hpp"
 

@@ -214,7 +214,7 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
                                    "required": True, "reason": "missing path"})
 
     components.append(_monitor_component())
-    driver_name = "rocminfo" if cfg.get("backend") == "hip" else "nvidia-smi"
+    driver_name = "nvidia-smi"
     components.append({"name": "gpu_driver_probe", "status": "unverified", "kind": "external_tool",
                        "required": False, "tool": shutil.which(driver_name),
                        "reason": "device/driver compatibility needs a live probe on the target host"})
@@ -240,8 +240,6 @@ def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | 
     if backend not in ("sycl", "hip") or not sys.platform.startswith("linux"):
         return None
     nodes = sorted(Path(dev_root, "dri").glob("renderD*"))
-    if backend == "hip" and Path(dev_root, "kfd").exists():
-        nodes.append(Path(dev_root, "kfd"))
     if not nodes or any(os.access(node, os.R_OK | os.W_OK) for node in nodes):
         return None
     return {"code": "GPU_DEVICE_ACCESS", "severity": "warning",

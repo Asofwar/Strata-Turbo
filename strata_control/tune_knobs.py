@@ -231,8 +231,6 @@ def machine_classes(ctx: Context) -> list[str]:
     if ctx.family == "qwen36":
         classes.append("D" if ctx.facts.get("hybrid_experts") else "E")
         return classes
-    if ctx.backend == "sycl":
-        return ["G"]
     if condition_holds("resident_ram", ctx) or (ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 12):
         classes.append("A")
     classes.append("B" if ctx.vram_mib >= 24000 else "C")

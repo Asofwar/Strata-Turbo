@@ -581,27 +581,6 @@ class StrixHaloCache(Base):
             return self.main([*argv, "--backend", "hip"], version="0.1.41", amd=self.HALO if amd is None else amd,
                              ram=ram, m="UD-IQ4_XS")
 
-    def test_cache_is_a_number_that_leaves_room(self):
-        code, out, cfg = self.run_halo(124.0)
-        self.assertEqual(code, 0, out)
-        args = cfg["args"]
-        self.assertEqual(args[args.index("--resident-budget-gib") + 1], "55")
-        slots = int(args[args.index("--expert-cache") + 1])
-        # 124 - 24 (left) - 55 (budget) = 45 GiB of 1.1 x the average expert (59.5 GB / 24576)
-        self.assertEqual(slots, int(45 / (59.5e9 / setup.UMA_EXPERTS * 1.1 / 2**30)))
-        self.assertTrue(0 < slots < setup.UMA_EXPERTS)
-        self.assertIn("expert cache: %d slots (not auto)" % slots, out)
-
-    def test_never_more_than_all_the_experts(self):
-        self.assertEqual(setup.uma_expert_cache("UD-IQ4_XS", 512.0, 55), setup.UMA_EXPERTS)
-
-    def test_no_room_keeps_auto_and_says_so(self):
-        self.assertIsNone(setup.uma_expert_cache("UD-IQ4_XS", 64.0, 40))
-        code, out, cfg = self.run_halo(64.0, ("--context", "8192", "--resident-budget-gib", "40"))
-        self.assertEqual(code, 0, out)
-        args = cfg["args"]
-        self.assertEqual(args[args.index("--expert-cache") + 1], "auto")
-        self.assertIn("leaves almost none for the expert cache", out)
 
     def test_a_discrete_card_keeps_auto(self):
         r9700 = [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.9, "arch": "gfx1201",
