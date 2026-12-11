@@ -8,13 +8,16 @@
 # (START-HERE.bat --setup --family cyber-tiel --yes --no-start, plus --draft-vocab cyrillic when Windows is in Russian),
 # puts a "Strata Turbo" shortcut on the desktop and in the Start menu (with Stop and Uninstall next to it) and starts
 # Strata Turbo in its own window: the chat opens in the browser when the model is ready. Run again, it updates to the
-# newest release and reuses the downloaded model.
+# newest release and reuses the downloaded model. The icon does the same by itself: each start first looks for a newer
+# release (8 seconds at most) and, when there is one, runs that release's own easy-install.ps1 (checked against its
+# SHA256SUMS.txt) before it starts.
 # Messages are in Russian when Windows is in Russian, else in English. The details go to <install folder>\install.log.
 #
 # This file is UTF-8 with a BOM: Windows PowerShell 5.1 reads a file without one in the ANSI code page.
 #
 # The install copies this file to <install folder>\Strata-Turbo.ps1, and the shortcuts run that copy:
-#     Strata-Turbo.ps1 start       start Strata Turbo and open the chat (only the chat when it is already running)
+#     Strata-Turbo.ps1 start       start Strata Turbo and open the chat (only the chat when it is already running);
+#                                  first it updates to a newer release when there is one (see Auto-Update)
 #     Strata-Turbo.ps1 stop        stop it
 #     Strata-Turbo.ps1 uninstall   remove it (asks first, and asks again before it deletes the downloaded model)
 #     Strata-Turbo.ps1             install or update
@@ -31,6 +34,8 @@
 #     STRATA_SKIP_CHECKS=1         a failed check only warns (for a PC the checks misjudge)
 #     STRATA_CHECK_ONLY=1          run the checks, then stop
 #     STRATA_NO_PAUSE=1            never wait for a key
+#     STRATA_NO_AUTO_UPDATE=1      the icon starts the installed version without looking for a newer one
+#                                  (a file no-auto-update.txt in the install folder does the same)
 # For tests (they change nothing on the PC):
 #     STRATA_SHORTCUTS_DIR=<dir>   the shortcuts go to <dir>\Desktop and <dir>\Programs, and no Apps entry is made
 #     STRATA_TEST_GPU=none | nodriver | "<name>;<compute capability>;<driver>;<VRAM MiB>"
@@ -946,6 +951,114 @@ function Serve([string]$homeDir, $inst) {
     return 1
 }
 
+# ------------------------------------------------------------------------------------------------ auto-update
+# The newest release's tag, asked quickly: a slow or missing internet must not hold the start. $null when unknown.
+function Latest-Tag {
+    if ($env:STRATA_RELEASE_DIR) {
+        $z = @(Get-ChildItem -LiteralPath $env:STRATA_RELEASE_DIR -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^Strata-(Turbo|Asofwar)-(.+)-windows-cuda13\.zip$' }) |
+             Sort-Object @{ Expression = { Version-Key ($_.Name -replace '^Strata-(Turbo|Asofwar)-', '') } } -Descending | Select-Object -First 1
+        if ($z) { return ('v' + [regex]::Match($z.Name, '^Strata-(Turbo|Asofwar)-(.+)-windows-cuda13\.zip$').Groups[2].Value) }
+        return $null
+    }
+    if ($env:STRATA_TEST_OFFLINE -eq '1') { return $null }
+    try {
+        # the release page's redirect names the latest tag, and it has no hourly limit like the API
+        $req = [Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'strata-turbo-easy-installer'
+        $req.Timeout = 8000
+        $resp = $req.GetResponse()
+        $loc = $resp.Headers['Location']
+        $resp.Close()
+        if ($loc -match '/releases/tag/([^/?#]+)') { return $Matches[1] }
+    } catch { Log ('auto-update, github.com: ' + $_.Exception.Message) }
+    return $null
+}
+
+# Before a start: when a newer release is out, the newer release's own installer updates this install (the model
+# is kept, setup reuses it), then the new version starts. Anything that goes wrong starts the installed version,
+# and the same release is not tried again for a day (running Strata-Turbo-Install.cmd tries it at once).
+function Auto-Update([string]$homeDir, $inst) {
+    if ($env:STRATA_NO_AUTO_UPDATE -eq '1' -or $env:STRATA_VERSION) { return $inst }
+    if (Test-Path -LiteralPath (Join-Path $homeDir 'no-auto-update.txt')) { return $inst }
+    $script:LogFile = Join-Path $homeDir 'install.log'
+    $tag = Latest-Tag
+    if (-not $tag) { return $inst }
+    $ver = $tag.TrimStart('v')
+    if ((Version-Key $ver) -le (Version-Key $inst.Name)) { return $inst }
+    $failed = Join-Path $homeDir 'auto-update-failed.txt'
+    if (Test-Path -LiteralPath $failed) {
+        $last = ([string](Get-Content -LiteralPath $failed -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
+        if ($last -eq $tag -and (Get-Item -LiteralPath $failed).LastWriteTime -gt (Get-Date).AddDays(-1)) {
+            Log ('auto-update: ' + $tag + ' failed less than a day ago')
+            return $inst
+        }
+    }
+    Log ('auto-update {0:yyyy-MM-dd HH:mm:ss}: {1} -> {2}' -f (Get-Date), $inst.Name, $ver)
+    Say ''
+    Say ((T ' Вышла новая версия Strata Turbo {0} (у вас {1}). Обновляю: это займёт несколько минут.' ' Strata Turbo {0} is out (this PC has {1}). Updating: it takes a few minutes.') -f $ver, $inst.Name) 'Cyan'
+    Say (T ' Скачанная модель остаётся, второй раз её качать не нужно.' ' The downloaded model is kept and not downloaded again.') 'Cyan'
+    $work = Join-Path $homeDir '.update'
+    $code = -1
+    try {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $work | Out-Null
+        $ps = Join-Path $work 'easy-install.ps1'
+        $sums = Join-Path $work 'SHA256SUMS.txt'
+        if ($env:STRATA_RELEASE_DIR) {
+            Copy-Item -LiteralPath (Join-Path $env:STRATA_RELEASE_DIR 'easy-install.ps1') -Destination $ps
+            Copy-Item -LiteralPath (Join-Path $env:STRATA_RELEASE_DIR 'SHA256SUMS.txt') -Destination $sums
+        } else {
+            $base = "https://github.com/$Repo/releases/download/$tag/"
+            [void](Get-File ($base + 'easy-install.ps1') $ps 0)
+            [void](Get-File ($base + 'SHA256SUMS.txt') $sums 0)
+        }
+        # the new installer runs only when the release's checksum list vouches for it
+        $line = Get-Content -LiteralPath $sums | Where-Object { $_ -match '\s\*?easy-install\.ps1$' } | Select-Object -First 1
+        if (-not $line) { throw ('SHA256SUMS.txt of ' + $tag + ' has no line for easy-install.ps1') }
+        $want = (-split $line)[0].ToLower()
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $ps).Hash.ToLower()
+        if ($got -ne $want) { throw ('easy-install.ps1 of ' + $tag + ': got ' + $got + ', wanted ' + $want) }
+        $keep = @{}
+        foreach ($k in 'STRATA_HOME', 'STRATA_VERSION', 'STRATA_NO_START', 'STRATA_NO_PAUSE') { $keep[$k] = [Environment]::GetEnvironmentVariable($k) }
+        try {
+            $env:STRATA_HOME = $homeDir
+            $env:STRATA_VERSION = $tag
+            $env:STRATA_NO_START = '1'
+            $env:STRATA_NO_PAUSE = '1'
+            $exe = Join-Path $PSHOME 'powershell.exe'
+            if (-not (Test-Path -LiteralPath $exe)) { $exe = 'powershell.exe' }   # (run from PowerShell 7: pwsh.exe there)
+            $p = Start-Process -FilePath $exe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $ps + '"') `
+                               -WorkingDirectory $homeDir -NoNewWindow -PassThru
+            $null = $p.Handle
+            $p.WaitForExit()
+            $code = $p.ExitCode
+        } finally {
+            foreach ($k in $keep.Keys) { [Environment]::SetEnvironmentVariable($k, $keep[$k]) }
+        }
+    } catch {
+        Log ('auto-update: ' + $_.Exception.Message)
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    try { $Host.UI.RawUI.WindowTitle = 'Strata Turbo' } catch { }
+    if ($code -eq 0) {
+        $new = Installed-Versions $homeDir | Where-Object { $_.Bat -and $_.Name -eq $ver } | Select-Object -First 1
+        if ($new) {
+            Remove-Item -LiteralPath $failed -ErrorAction SilentlyContinue
+            Say ''
+            Say ((T ' Strata Turbo обновлена до версии {0}.' ' Strata Turbo is updated to {0}.') -f $ver) 'Green'
+            return $new
+        }
+        Log ('auto-update: the installer ended well, but ' + $ver + ' has no start script')
+    }
+    Set-Content -LiteralPath $failed -Value $tag -Encoding ASCII -ErrorAction SilentlyContinue
+    Say ''
+    Say ((T ' Обновить до версии {0} не получилось, запускаю установленную версию {1}. Подробности: {2}' ' Could not update to {0}; starting the installed version {1}. Details: {2}') -f $ver, $inst.Name, $script:LogFile) 'Yellow'
+    Say (T ' Попробовать обновиться ещё раз можно, запустив установщик Strata-Turbo-Install.cmd.' ' To try the update again, run the installer Strata-Turbo-Install.cmd.') 'Yellow'
+    return $inst
+}
+
 function Start-Strata([string]$homeDir) {
     try { $Host.UI.RawUI.WindowTitle = 'Strata Turbo' } catch { }
     $inst = Installed-Versions $homeDir | Where-Object { $_.Bat } | Select-Object -First 1
@@ -965,6 +1078,9 @@ function Start-Strata([string]$homeDir) {
         Start-Sleep -Seconds 5
         return 0
     }
+    # this window is the one starting: a second click meanwhile says so instead of updating or starting again
+    Set-Content -LiteralPath (Join-Path $homeDir 'strata-turbo.pid') -Value (Pid-Stamp $PID) -Encoding ASCII
+    $inst = Auto-Update $homeDir $inst
     return (Serve $homeDir $inst)
 }
 
