@@ -544,6 +544,11 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
         message.pop("_call_id", None)
         for call in message.get("tool_calls") or []:
             call.pop("_call_id", None)
+def require_messages(messages: list) -> None:
+    """A chat request with no message at all is a 400 (OpenAI: "empty array. Expected an array with minimum length 1"); the
+    template would otherwise render just the assistant turn and the model would answer nothing."""
+    if not messages:
+        raise ValueError("messages must be a non-empty list: send at least one message")
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
@@ -621,10 +626,40 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
+def _anthropic_tool(t: dict) -> dict:
+    """An Anthropic tool -> the template's form of it (also what the output parser reads its schema from)."""
+    return {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
+
+
+def anthropic_tools(req: dict) -> tuple[list[dict] | None, bool]:
+    """#4663, Anthropic's tool search: (every tool the request declared, the `defer_loading` ones included, whether any
+    tool is deferred).  A deferred tool is callable although the prompt does not list it.  A client that defers tools
+    (Claude Code) holds back more than it declares - it names the rest in the conversation and runs a call for any of
+    them - so with one deferred tool a call for an undeclared name is a call too (OutputParser's `deferred`)."""
+    tools = _tool_list(req.get("tools"), None)
+    return [_anthropic_tool(t) for t in tools] or None, any(t.get("defer_loading") for t in tools)
+
+
+def _tool_references(content, deferred: dict):
+    """A tool_result's tool_reference blocks (a tool search's results) -> the referenced deferred tools' definitions,
+    in the form the prompt lists tools: the model sees a tool where it was loaded, and the prompt's start (its tool
+    list) stays the same, so the prompt cache does too.  Any other reference is left out as before (_check_parts): a
+    listed tool is in the prompt already, and an old one (its MCP server gone) must not fail the rest of the session."""
+    if not isinstance(content, list):
+        return content
+    return [{"type": "text", "text": "<tools>\n" + json.dumps(deferred[p.get("tool_name")], ensure_ascii=False) + "\n</tools>"}
+            if isinstance(p, dict) and p.get("type") == "tool_reference" and isinstance(p.get("tool_name"), str)
+            and p["tool_name"] in deferred else p
+            for p in content]
+
+
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
+    declared = _tool_list(req.get("tools"), None)
+    # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
+    deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
     messages = []
     system = req.get("system")
     if system:
@@ -656,7 +691,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
+                    _tool_references(block.get("content"), deferred),
+                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
                                  "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
@@ -668,8 +704,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             messages.append(out)
     # A client may send results in the order its tools finished (Claude Code does for parallel calls)
     _order_chat_tool_results(messages)
-    tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
-             for t in _tool_list(req.get("tools"), None)] or None
+    tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
     # "output_config": {"effort": "low" | "medium" | "high"}
@@ -725,27 +760,274 @@ CALL_END = "</tool_call>"
 PARAM_END = "</parameter>"
 FUNC_START = "<function="
 FUNC_END = "</function>"
+# #3441: the opener a model writes when it drifts by a token inside the envelope the template documents:
+# `<=NAME>` (the word `function` dropped), `<function:NAME>`, `<function =NAME>`, or the bare `<NAME>`
+_LOOSE_OPEN = re.compile(r"<\s*(?:function\s*[=:]\s*|=\s*)?([A-Za-z0-9_.\-]+)\s*>")
+_PREFIX_LOOKBACK = 256     # how far before a new delta a prefixed name or a misspelt opener can start (see OutputParser._prefixed)
+# #5409: `<function=tools actio>` / `<function=tools>`; the prefixes are the ones of #4751
+_PREFIX_SPACED = re.compile(r"(<function=\s*(?:tools|functions|default_api)[ \t]+)([^<>\s]+)\s*>")
+_PREFIX_PART = re.compile(r"<function=\s*(?:tools|functions|default_api)[ \t]+[^<>\s]{0,80}\s*$")
+_PREFIX_BARE = re.compile(r"(<tool_call>\s*)<function=\s*(tools|functions|default_api)\s*>(.*?)</function>", re.S)
+_PREFIX_BARE_OPEN = re.compile(r"<tool_call>\s*<function=\s*(tools|functions|default_api)\s*>(?!.*</function>)", re.S)
+# #5276: `<toolcall>` / `<tool-call>` as the opener (then whitespace, `<function=NAME>`), and such an opener still arriving
+_MISSPELT_OPEN = re.compile(r"<tool-?call>(\s*)<function=(\s*[^<>\s]+\s*)>")
+_MISSPELT_PART = re.compile(r"<tool-?call>\s*<function=[^<>]{0,80}$|<tool-?call>\s*(?:<(?:f(?:u(?:n(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?$")
+# #5969 (recover): Claude's `<invoke name="NAME"><parameter name="K">V</parameter></invoke>` dialect inside the wrapper
+_INVOKE_OPEN = re.compile(r'<invoke\s+name="([^"<>\n]+)"\s*>')
+_INVOKE_PART = re.compile(r'<(?:i(?:n(?:v(?:o(?:k(?:e(?:\s+(?:n(?:a(?:m(?:e(?:=(?:"[^"<>\n]*"?)?)?)?)?)?)?)?)?)?)?)?)?)?\s*$')
+_INVOKE_PARAM = re.compile(r'((?:<invoke\s+name="[^"<>\n]+"\s*>|</parameter>)\s*)<parameter\s+name="([^"<>\n]+)"\s*>')
+# the call's end: `</invoke>` right after a value's `</parameter>` or the opener (a value may hold the words)
+_INVOKE_END = re.compile(r'(?:</parameter>|<invoke\s+name="[^"<>\n]+"\s*>)\s*</invoke>')
 
 
-def param_end(text: str, final: bool = False) -> int:
-    """Where a parameter value in `text` ends: the first `</parameter>` followed (after whitespace) by the next
-    `<parameter=` or `</function>` - the same text inside a value (a file that documents the call format, #210) is
-    part of the value.  -1: none yet; -2: a candidate whose follower has not arrived (streaming; `final` accepts it)."""
-    at = text.find(PARAM_END)
+def invoke_to_template(raw: str) -> str:
+    """#5969: an `<invoke ...>` call body (up to its `</invoke>`) in the template's form: `<function=T>`,
+    `<parameter=K>`, `</function>`; the tags are rewritten only where the call's structure has them."""
+    m = _INVOKE_OPEN.match(raw.lstrip())
+    body = raw.lstrip()
+    body = _INVOKE_PARAM.sub(lambda p: p.group(1) + PARAM_START + p.group(2) + ">", body)
+    body = _INVOKE_PARAM.sub(lambda p: p.group(1) + PARAM_START + p.group(2) + ">", body)   # (overlapping neighbours)
+    body = FUNC_START + m.group(1) + ">" + body[m.end():]
+    return body[:len(body) - len("</invoke>")] + FUNC_END if body.endswith("</invoke>") else body
+
+
+_LOOSE_PART = re.compile(r"<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*\s*$")
+
+
+# a quoted call's opener in a value: `<function=NAME>` and its first parameter or close; a bare FUNC_START is text
+_QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
+
+
+#: #4701: how much text after a closing sequence is looked at before the value is taken as ended there (a call followed by a long sentence)
+CLOSE_LOOKAHEAD_CHARS = 1500
+
+
+def _close_verdict(after: str, final: bool) -> str:
+    """`after` starts with `</function>` and/or `</tool_call>` right after a `</parameter>`.  A file that documents the call format has those
+    three tags on lines of its own inside a value (#4701), so the sequence only ends the value when what follows is the end of the turn, another
+    call, or prose with no closing tag after it.  "end": the value ends here; "continue": it goes on to the next `</parameter>`; "hold": not
+    decidable yet (streaming): wait for more text.  Bounded: the end of the turn (`final`), a new `<tool_call>`, or CLOSE_LOOKAHEAD_CHARS of
+    text decide, so a call is never held longer than that."""
+    m = re.match(r"(?:</function>)?\s*</tool_call>", after)
+    if not m:
+        tail = after[len(FUNC_END):].lstrip() if after.startswith(FUNC_END) else after
+        if not final and CALL_END.startswith(tail):
+            return "hold"                                  # #5040: `</tool_call>` is still arriving: a streamed view must not end the value yet
+        return "end"                                       # the call is cut, or it has no wrapper: as before
+    rest = after[m.end():].lstrip()
+    if not rest:
+        return "end" if final else "hold"                  # the usual call: the turn ends right after it
+    if rest.startswith(CALL_START):
+        return "end"
+    if not final and CALL_START.startswith(rest):
+        return "hold"                                      # `<tool_c` of a second call is arriving
+    if CALL_START in rest:
+        return "end"                                       # prose, then another call: this one is complete
+    if PARAM_END in rest or CALL_END in rest or FUNC_END in rest:
+        return "continue"                                  # prose, then closing tags again: the text was part of the value
+    if final or len(rest) > CLOSE_LOOKAHEAD_CHARS:
+        return "end"
+    return "hold"
+
+
+
+def param_end(text: str, final: bool = False, name: str | None = None, hold: bool = True,
+              allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
+    """Where a parameter value in `text` ends: the first PARAM_END followed (after whitespace) by the next
+    PARAM_START or FUNC_END, or by the wrapper's CALL_END when the call's `</function>` was left out (#4427) - the
+    same text inside a value (a file that documents the call format, #210) is
+    part of the value.  #4078: a close inside a call the value itself quotes (more _QUOTED_OPEN than FUNC_END before
+    it), or one followed by the same string parameter `name` again, is part of the value too.  `text` starts at the value.
+    #6032 R4: `closer` (`</NAME>` of a value opened as the element `<NAME>`) ends it too, under the same follower rule;
+    close_len() says which closer stands at the answer.
+    -1: none yet; -2: a candidate whose follower has not arrived (streaming; `final` accepts it)."""
+    def nxt(start):
+        a = text.find(PARAM_END, start)
+        b = text.find(closer, start) if closer else -1
+        return a if b < 0 or 0 <= a < b else b
+    at = nxt(0)
     while at >= 0:
-        after = text[at + len(PARAM_END):].lstrip()
-        if after.startswith(("<parameter=", FUNC_END)):
-            return at
-        if not after or "<parameter=".startswith(after) or FUNC_END.startswith(after):
-            return at if final else -2
-        at = text.find(PARAM_END, at + 1)
+        if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
+            after = text[at + close_len(text, at, closer):].lstrip()
+            if after.startswith(PARAM_START):
+                gt = after.find(">")
+                if gt < 0:
+                    return at if final else -2
+                if not allow_reopen or name is None or after[len(PARAM_START):gt].strip() != name:
+                    return at
+            elif after.startswith((FUNC_END, CALL_END)):          # #4427: the model left out its `</function>`
+                verdict = _close_verdict(after, final) if hold else "end"      # hold=False: a call inside the reasoning keeps its old rule
+                if verdict == "end":
+                    return at
+                if verdict == "hold":
+                    return -2
+            elif after.startswith(FOLLOWERS) or _follower_form(after):    # #6032 R1: the damaged followers
+                return at
+            elif names and opener_at(after, names, final) not in (None, "pending"):
+                return at                       # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
+            elif names is not None and _stub_follows(after):
+                return at                       # #6032 R5 (recover): the model's empty stub, or a repeated closer
+            elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after) or CALL_END.startswith(after) \
+                    or any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None \
+                    or (names and opener_at(after, names, final) == "pending") \
+                    or (names is not None and _stub_follows(after) is None):
+                return at if final else -2
+        at = nxt(at + 1)
     return -1
 
 
-def call_end(text: str) -> int:
+def close_len(text: str, at: int, closer: str | None = None) -> int:
+    """#6032 R4: the length of the value closer param_end found at `at`: `</parameter>`, or the element's `</NAME>`."""
+    return len(closer) if closer and not text.startswith(PARAM_END, at) and text.startswith(closer, at) else len(PARAM_END)
+
+
+# #6032 R1: what else ends a value after its `</parameter>` (Gyro / Coder-L recordings): the Anthropic XML form's
+# `</invoke>` and `<parameter name=` written in place of the call format's own tags, and a garbled `</<`
+FOLLOWERS = ("</<", "</invoke>", "<parameter name=")
+_DAMAGED_OPENER = re.compile(r"<=[^<>\s]+>")          # `<=NAME>`: a damaged parameter opener
+_STRAY_CLOSER = re.compile(r"</(?!parameter>|function>|tool_call>)[^<>\s=/]+>\s*")
+
+
+def _follower_form(after: str):
+    """#6032 R1: `after` (what follows a `</parameter>`, no leading whitespace) starts with a damaged opener `<=NAME>`,
+    or with a stray closer `</NAME>` standing where `</function>` belongs (then `</tool_call>`): True; None while it
+    may still become one (streaming); False otherwise (a tag of the value itself: the value goes on)."""
+    if _DAMAGED_OPENER.match(after):
+        return True
+    if re.fullmatch(r"<=[^<>\s]*", after):
+        return None
+    m = _STRAY_CLOSER.match(after)
+    if m:
+        rest = after[m.end():]
+        if rest.startswith(CALL_END):
+            return True
+        return None if not rest or CALL_END.startswith(rest) else False
+    return None if re.fullmatch(r"</(?!parameter>|function>|tool_call>)[^<>\s=/]*", after) else False
+
+
+# #6032 R5: the model's empty stub after a value (Gyro / Coder-L recordings): a lone `<` or `</` line, a line of one tag
+# (`</head_after>`), either closed by a `</parameter>` or followed by the next opener; and a closer written again
+_STUB = re.compile(r"(?:</?[ \t]*\n|<[/=]?[^<>\s=/]+>[ \t]*\n)\s*")
+_STUB_NEXT = (PARAM_END, "<parameter=", "</function>", "</tool_call>") + ("</<", "</invoke>", "<parameter name=")
+
+
+def _stub_follows(after: str):
+    """#6032 R5: `after` (what follows a value's `</parameter>`, no leading whitespace) is a closer written again, or
+    an empty stub line followed by a closer or an opener: True; None while it may still become one; False otherwise."""
+    if after.startswith(PARAM_END):
+        return True
+    m = _STUB.match(after)
+    if m:
+        rest = after[m.end():]
+        if rest.startswith(_STUB_NEXT):
+            return True
+        return None if not rest or any(t.startswith(rest) for t in _STUB_NEXT) else False
+    return None if re.fullmatch(r"</?[ \t]*|<[/=]?[^<>\s=/]*>?[ \t]*", after) else False
+
+
+NOT_PARAMS = ("function", "think", "parameter")
+
+
+def param_name(opener: str) -> str | None:
+    """#6032 R1: the parameter a `<parameter=` opener names (`opener`: what follows `=` up to the `>` found): the name
+    cut at its first whitespace, `<` or `>` (the model ran a closer or `</think>` into it, or put a space before the
+    `>`); None - the value is read and dropped - when that leaves nothing, a placeholder (null / none) or one of the
+    call format's own tag names."""
+    name = re.split(r"[\s<>]", opener.lstrip(), 1)[0]
+    if not name or name in NOT_PARAMS or name.lower() in ("null", "none"):
+        return None
+    return name
+
+
+ARGS_START = "<arguments>"
+
+
+def json_args(s: str, props=None, notes: list | None = None):
+    """#6032 R3 (recover): `s` starts with `<arguments>` + a JSON object (Gyro / Coder-L wrote the call's arguments so,
+    instead of `<parameter=` tags), closed by `</arguments>`, by the stray `</parameter>` the model wrote, or by
+    nothing.  -> (arguments, length read) with each string value of a declared non-string parameter read by its type
+    (coerce_value); None while the object is not whole (a call cut inside it is never run with partial strings)."""
+    t = s[len(ARGS_START):]
+    body = t.lstrip()
+    try:
+        obj, end = json.JSONDecoder().raw_decode(body)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    tail = re.match(r"\s*(?:</arguments>|" + re.escape(PARAM_END) + r")?", body[end:])
+    args = {}
+    for k, v in obj.items():
+        declared = declared_type((props or {}).get(k))
+        if isinstance(v, str) and declared is not None and not _declares(declared, "string"):
+            v = coerce_value(v, declared, notes)
+            if v is _SKIP:
+                continue
+        args[k] = v
+    return args, len(ARGS_START) + len(t) - len(body) + end + tail.end()
+
+
+_COLON_OPENER = re.compile(r"<parameter=([^<>\s:=]+):[ \t]*([^\n<>]*)\n")
+_BARE_OPENER = re.compile(r"<(?:/|=)?([^<>\s=/]+)>")
+# #5969: the Anthropic XML form's parameter opener written inside the call format's `<function=NAME>` (a declared parameter)
+_NAMED_OPENER = re.compile(r'<parameter\s+name\s*=\s*"?([^"<>\s]+)"?\s*>')
+
+
+def opener_at(s: str, names=None, final: bool = False):
+    """#6032 R2: the parameter opener `s` starts with (no leading whitespace), at a point where one may begin (after
+    the function opener or a value's `</parameter>`).  -> (name, length, inline value): name None = read and dropped;
+    inline value: the colon form's own value, the rest None.  "pending": it may still become one (streaming; `final`
+    decides); None: no opener here.
+      `<parameter=NAME>`: the call format's own (the name as param_name reads it);
+      `<parameter=NAME: value` + line break (no `>` on the line): NAME with that value, quotes around it dropped,
+          then its `</parameter>` (Gyro / Coder-L, recorded);
+      `<NAME>`, `</NAME>`, `<=NAME>`: an opener of NAME when NAME is in `names` (the call's declared parameters not
+          set yet); any other such tag is no opener (a tag of the text, or one R1 drops)."""
+    if s.startswith(PARAM_START):
+        line = s.split("\n", 1)[0]
+        gt = line.find(">")
+        if gt >= 0:
+            return param_name(s[len(PARAM_START):gt]), gt + 1, None
+        m = _COLON_OPENER.match(s)
+        if m:
+            value = m.group(2).strip()
+            if value.startswith('"'):
+                value = value[1:]
+                value = value[:-1] if value.endswith('"') else value
+            tail = re.match(r"\s*" + re.escape(PARAM_END), s[m.end():])
+            if tail is None and not final and PARAM_END.startswith(s[m.end():].lstrip()):
+                return "pending"
+            return param_name(m.group(1)), m.end() + (tail.end() if tail else 0), value
+        if "\n" not in s:
+            # the `>` still arriving, or a long name: held, except that the call's own scan reads it as before when
+            # the line ends (a `<parameter=` line with neither `>` nor a colon form is no opener)
+            if s.find(">") < 0 and not final:
+                return "pending"
+            gt = s.find(">")
+            return (param_name(s[len(PARAM_START):gt]), gt + 1, None) if gt >= 0 else None
+        return None, len(line), None        # #6032 R5: an opener cut before its `>` (its line ends first): dropped
+    if names:
+        m = _NAMED_OPENER.match(s)
+        if m:                                # #5969: `<parameter name="NAME">` inside a `<function=` call
+            return (m.group(1), m.end(), None) if m.group(1) in names else None
+        if not final and any(f'<parameter name="{n}">'.startswith(s) or f"<parameter name={n}>".startswith(s)
+                             for n in names):
+            return "pending"
+        m = _BARE_OPENER.match(s)
+        if m:
+            return (m.group(1), m.end(), None) if m.group(1) in names else None
+        if not final and re.fullmatch(r"<[/=]?[^<>\s=/]*", s) and any(
+                n.startswith(s.lstrip("</=")) for n in names):
+            return "pending"
+    return None
+
+
+def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> int:
     """Where a tool call's body ends (#210): the `</tool_call>` after the call's own `</function>`, found by walking
     its parameters with param_end, so a value may contain either tag.  -1: not complete yet.  A body that is not in
-    the call format ends at the first `</tool_call>`, as before."""
+    the call format ends at the first `</tool_call>`, as before.  #6032 R4 (recover): `names` - the declared
+    parameters of the call's tool - lets the walk step over damaged openers and elements as parse_tool_call reads them."""
+    seen = set()
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith("<function="):
@@ -758,14 +1040,34 @@ def call_end(text: str) -> int:
         rest = text[pos:]
         s = rest.lstrip()
         pos += len(rest) - len(s)
-        if s.startswith("<parameter="):
+        # #6032 R2-R5 (recover, the tool's names known): every opener as parse_tool_call reads it - a damaged one, an
+        # element, the colon form, one cut before its `>` - so the walk never runs one call's end into the next call
+        got = opener_at(s, set(names) - seen, final) if names and not s.startswith(FUNC_END) else None
+        if got == "pending":
+            return -1
+        if got is not None and got[2] is not None:            # the colon form: its value and closer are read
+            seen.add(got[0])
+            pos += got[1]
+        elif s.startswith("<parameter=") and got is None:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:])
+            pname = param_name(text[pos:gt].split("=", 1)[1])
+            end = param_end(text[gt + 1:], final, pname, hold, allow_reopen=True,
+                            names=(set(names) - seen - {pname}) if names else None)
             if end < 0:
                 return -1
+            seen.add(pname)
             pos = gt + 1 + end + len(PARAM_END)
+        elif got is not None:                                 # #6032 R2 / R4 / R5: any opener, an element too
+            pname, length, _ = got
+            closer = "</%s>" % pname if pname and s.startswith("<%s>" % pname) else None
+            end = param_end(text[pos + length:], final, pname, hold, allow_reopen=True,
+                            names=set(names) - seen - {pname}, closer=closer)
+            if end < 0:
+                return -1
+            seen.add(pname)
+            pos = pos + length + end + close_len(text[pos + length:], end, closer)
         elif s.startswith(FUNC_END):
             rest = text[pos + len(FUNC_END):]
             s = rest.lstrip()
@@ -844,7 +1146,7 @@ def function_end(text: str) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:])
+            end = param_end(text[gt + 1:], name=param_name(text[pos:gt].split("=", 1)[1]), hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
             if end < 0:
                 return -1
             pos = gt + 1 + end + len(PARAM_END)
@@ -882,7 +1184,190 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
 
 
-def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+LENIENT_MAX = 1 << 20           # the longest value lenient_json will try (it is a python loop)
+
+
+class _Lenient:
+    """A JSON reader for the slips a model makes inside an array or object argument (#4427): a trailing or doubled comma,
+    single quotes and Python's True/False/None, a bare string between two members of an object (`"status": "pending",
+    "in_progress", "pending": false`), brackets left open at the end, extra closers at the end.  It is only asked about
+    text json.loads has refused.  It never guesses at a value: a string cut short, an unknown word, a missing colon
+    after a key, anything else raises ValueError."""
+
+    _WORDS = {"true": True, "false": False, "null": None, "True": True, "False": False, "None": None}
+    _ESC = {'"': '"', "'": "'", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    _TOKEN = re.compile(r"[^\s,\]}:]+")
+
+    def __init__(self, text: str):
+        self.s, self.i = text, 0
+
+    def peek(self) -> str:
+        s, n = self.s, len(self.s)
+        while self.i < n and s[self.i] in " \t\r\n":
+            self.i += 1
+        return s[self.i:self.i + 1]
+
+    def string(self) -> str:
+        s, q = self.s, self.s[self.i]
+        self.i += 1
+        out = []
+        while self.i < len(s):
+            c = s[self.i]
+            if c == q:
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                self.i += 1
+                e = s[self.i:self.i + 1]
+                if e == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", s[self.i + 1:self.i + 5]):
+                    out.append(chr(int(s[self.i + 1:self.i + 5], 16)))
+                    self.i += 5
+                    continue
+                if e not in self._ESC:
+                    raise ValueError("bad escape")
+                out.append(self._ESC[e])
+            else:
+                out.append(c)
+            self.i += 1
+        raise ValueError("string not closed")
+
+    def value(self, depth: int = 0):
+        if depth > 64:
+            raise ValueError("too deep")
+        c = self.peek()
+        if c == "{":
+            return self.obj(depth + 1)
+        if c == "[":
+            return self.arr(depth + 1)
+        if c in ('"', "'"):
+            return self.string()
+        m = self._TOKEN.match(self.s, self.i)
+        if not m:
+            raise ValueError("no value")
+        self.i = m.end()
+        if m.group() in self._WORDS:
+            return self._WORDS[m.group()]
+        return json.loads(m.group())            # a number, or ValueError
+
+    def obj(self, depth: int):
+        self.i += 1
+        out: dict = {}
+        while True:
+            c = self.peek()
+            if not c or c == "}":               # (no closer: the brackets were left open at the end)
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            if c not in ('"', "'"):
+                raise ValueError("object member")
+            key = self.string()
+            if self.peek() == ":":
+                self.i += 1
+                out[key] = self.value(depth)
+            elif self.peek() not in (",", "}", ""):     # a bare string where a member belongs is dropped
+                raise ValueError("object member")
+
+    def arr(self, depth: int):
+        self.i += 1
+        out: list = []
+        while True:
+            c = self.peek()
+            if not c or c == "]":
+                self.i += 1
+                return out
+            if c == ",":
+                self.i += 1
+                continue
+            out.append(self.value(depth))
+            if self.peek() not in (",", "]", ""):
+                raise ValueError("array element")
+
+
+def lenient_json(text: str):
+    """The JSON array or object `text` was meant to be, read past the slips of _Lenient; ValueError for anything else
+    (and for text that is not an array or object).  Valid JSON is not its business: callers try json.loads first."""
+    t = text.strip()
+    m = _JSON_FENCE.match(t)
+    if m:
+        t = t[m.end():].rstrip()
+        t = t[:-3].rstrip() if t.endswith("```") else t
+    if not t.startswith(("[", "{")) or len(t) > LENIENT_MAX:
+        raise ValueError("not an array or object")
+    r = _Lenient(t)
+    v = r.value()
+    if t[r.i:].strip("]}) \t\r\n"):
+        raise ValueError("text after the value")
+    return v
+
+
+def declared_type(prop, depth: int = 0):
+    """#2371: a parameter's declared JSON type(s) for coerce_value: its "type", or the union of its anyOf / oneOf
+    branches' types (["boolean", "null"] for {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, a nested branch
+    included).  None when a branch names no type (a $ref, an open schema): the value is then read as with no schema.
+    Callers used to read the top-level "type" only, so a boolean declared through anyOf / oneOf stayed the text "True"."""
+    if not isinstance(prop, dict) or depth > 8:
+        return None
+    t = prop.get("type")
+    if t is not None:
+        return t
+    for key in ("anyOf", "oneOf"):
+        branches = prop.get(key)
+        if isinstance(branches, list) and branches:
+            out = []
+            for b in branches:
+                bt = declared_type(b, depth + 1)
+                if bt is None:
+                    return None
+                for x in bt if isinstance(bt, list) else [bt]:
+                    if x not in out:
+                        out.append(x)
+            return out[0] if len(out) == 1 else out
+    return None
+
+
+_SKIP = object()          # #5493: coerce_value's "leave this parameter out"
+
+
+def _declares(declared, kind: str) -> bool:
+    return declared == kind or (isinstance(declared, list) and kind in declared)
+
+
+def coerce_value(value: str, declared, notes: list | None = None):
+    """A non-string parameter's text -> its value by the tool's declared type: JSON when it parses; else an array or an
+    object read with lenient_json (a note says so in `notes`); else the text itself, as before.  An array or object that
+    arrived as a JSON string of itself is decoded once more.  #5493: a declared non-string parameter written empty or as
+    a null placeholder (null / None) is null when its type allows null, else _SKIP (left out, not sent as the text)."""
+    if declared == "string":
+        return value
+    boolean = declared == "boolean" or (isinstance(declared, list) and "boolean" in declared and "string" not in declared)
+    if boolean and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"         # #5979: the model's Python spelling (True / False) of a declared boolean is the boolean
+    s = value.strip()
+    if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
+        return None if _declares(declared, "null") else _SKIP
+    try:
+        v = json.loads(value)
+    except ValueError:
+        if not value.lstrip().startswith(("[", "{", "`")) or _declares(declared, "string"):
+            return value
+        try:
+            v = lenient_json(value)
+        except (ValueError, RecursionError):
+            return value
+        if notes is not None:
+            notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
+        return v
+    if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return coerce_value(v, declared, notes)
+    return v
+
+
+def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
     objects/arrays/numbers/booleans)."""
@@ -893,25 +1378,54 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
-    while "<parameter=" in rest:
-        rest = rest[rest.index("<parameter=") + len("<parameter="):]
-        pname = rest[:rest.index(">")]
-        rest = rest[rest.index(">") + 1:]
-        end = param_end(rest, final=True)
-        value = rest[:end] if end >= 0 else rest
-        rest = rest[end + len(PARAM_END):] if end >= 0 else ""
-        if value.startswith("\n"):
-            value = value[1:]
-        if value.endswith("\n"):
-            value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
+    if recover and rest.lstrip().startswith(ARGS_START):     # #6032 R3: the arguments as one JSON object
+        got = json_args(rest.lstrip(), props, notes)
+        if got is None:
+            raise ValueError("malformed tool call: " + body[:80])
+        args.update(got[0])
+        rest = rest.lstrip()[got[1]:]
+    openers = dropped = 0
+    while True:
+        # #6032 R2 (recover): where a parameter may begin, a damaged opener of a declared parameter not set yet
+        # counts (opener_at); anything else is skipped to the next `<parameter=`, as before
+        unset = {n for n in props if n not in args} if recover else None
+        s = rest.lstrip()
+        got = opener_at(s, unset, final=True) if (recover and not s.startswith(PARAM_START)) else None
+        if got is None:
+            if "<parameter=" not in rest:
+                break
+            rest = rest[rest.index("<parameter="):]
+            if recover:
+                got = opener_at(rest, unset, final=True)
+            if got is None:                                  # the old reading (a `<parameter=` with no `>` raises)
+                got = (param_name(rest[len(PARAM_START):rest.index(">")]), rest.index(">") + 1, None)
+            s = rest
+        pname, length, inline = got
+        openers += 1
+        dropped += pname is None
+        closer = "</%s>" % pname if recover and pname and s.startswith("<%s>" % pname) else None   # #6032 R4: an element
+        rest = s[length:]
+        declared = declared_type(props.get(pname)) if pname else None
+        if inline is not None:                               # the colon form carries its value on the opener's line
+            value = inline
         else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+            # #5493: a close followed by the same name again is part of a STRING value (#4078); a non-string parameter
+            # written twice is two writes of it, and the later one counts
+            end = param_end(rest, final=True, name=pname, allow_reopen=(declared is None or _declares(declared, "string")),
+                            names={n for n in props if n not in args and n != pname} if recover else None, closer=closer)
+            value = rest[:end] if end >= 0 else rest
+            rest = rest[end + close_len(rest, end, closer):] if end >= 0 else ""
+            if value.startswith("\n"):
+                value = value[1:]
+            if value.endswith("\n"):
+                value = value[:-1]
+        v = coerce_value(value, declared, notes) if pname else _SKIP
+        if v is not _SKIP:
+            args[pname] = v
+    if recover and openers and dropped == openers and not args:
+        # #6032 R5: every parameter the model began was unreadable (an opener cut before its `>`, a stub): the call is
+        # not run with no arguments at all - it goes back as the text it is
+        raise ValueError("malformed tool call: no readable parameter: " + body[:80])
     return ToolCall(name=name, arguments=args)
 
 
@@ -923,11 +1437,54 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
+        # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
+        # than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text ended the turn.
+        self.deferred = deferred
+        # #804/#3075: in the answer too, a call counts only for a tool the request declared.  With tools declared a
+        # call for another name stays text (the Responses spelling `namespace__tool` of a `namespace.tool` counts as
+        # that tool); `declared_only` extends the rule to a request that declared none (Chat Completions, Anthropic:
+        # the client has no tool to run).  The Responses route leaves it off: a Codex compaction request keeps its
+        # conversation's tools in the prompt only, and its calls come back as before.
+        self.declared_only = declared_only
+        # A declared namespace.member tool is also accepted as namespace__member (PR #3556),
+        # namespace=member (Qwen writes the <function= tag's equals sign into the name),
+        # namespace_member (one underscore dropped), and the bare member when exactly one
+        # declared tool has it. Only an unambiguous alias counts, and an exactly declared
+        # name always wins over an alias.
+        aliases = {}
+        for name in self.schemas:
+            if isinstance(name, str) and "." in name:
+                namespace, member = name.rsplit(".", 1)
+                for alias in (f"{namespace}__{member}", f"{namespace}={member}",
+                              f"{namespace}_{member}", member):
+                    aliases.setdefault(alias, set()).add(name)
+        # #3796: the same tool written with every `__` collapsed to `_` (`mcp__playwright__browser_navigate` as
+        # `mcp_playwright_browser_navigate`, the way Qwen often flattens a name) is that tool.  Only a spelling of a declared
+        # name: a reordered or renamed tool (`server1_label_values` for `label_values_mcp_server1`) is not guessed.
+        for name in self.schemas:
+            if isinstance(name, str) and "__" in name:
+                aliases.setdefault(name.replace("__", "_"), set()).add(name)
+                # #5281: a namespaced MCP tool (`mcp__assets__get_asset_info`) written with its last segment only (`get_asset_info`),
+                # as the bare member of a dotted name is accepted above; only when exactly one declared tool ends that way
+                last = name.rsplit("__", 1)[1]
+                if last:
+                    aliases.setdefault(last, set()).add(name)
+        # #4751: a programmatic-tool-calling harness (the DeepSeek Harness's PTC mode) shows the model its tools as `tools.write(...)`
+        # inside code, and the model then writes the native call with that spelling (`tools.write`, also `functions.write`).  The
+        # prefix is not part of the declared name; the same unambiguous-alias rule applies, an exactly declared name always wins.
+        for name in self.schemas:
+            if isinstance(name, str) and name:
+                for prefix in ("tools.", "functions.", "default_api."):
+                    aliases.setdefault(prefix + name, set()).add(name)
+        self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
+                        if len(names) == 1 and alias not in self.schemas}
+        self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
+        self.unread_names: list[str] = []   # the names (first few) of those that named a tool the request did not declare
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -938,23 +1495,70 @@ class OutputParser:
         # reasoning text before them is tracked (code fence, inline code, current line) to tell an act from a quote.
         self.pending: list[list] = []
         self.rescued = 0             # calls delivered from the reasoning
+        self.notes: list[str] = []   # #4427: what was repaired in the arguments of the calls (a damaged JSON array or object)
+        self.after_think = False     # #4077: the reasoning ended at a bare `</think>` (a second one in the answer is a stray)
+        self.stray_think = 0         # ... and the strays of that kind dropped from the answer
         self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
         self.fence, self.line, self.ticks = "", "", 0
-        # recover (opt-in, the config's "tool_call_recovery"): a declared tool's call written next to the template's
+        self._prev_blank = self._indented = False   # #4703: the line before was blank / this is inside an indented (4-space) code block
+        # recover (on in the server since 0.2.8, off for a bare OutputParser; the config's "tool_call_recovery": false turns it off): a declared tool's call written next to the template's
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
         # start of a line outside code, or a second call in the same <tool_call> (which otherwise merges into one).
         self.recover = recover
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
         self.batch = False           # the call being finished is followed by another in the same wrapper
+        self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
+        self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._reset_scan()
+
+    @property
+    def clean(self) -> bool:
+        """Nothing is held back: a clean point to stop the thinking at (a parser that rewrites the model's text also counts
+        what it holds; #4686: so does a call body moved out of the buffer while it streams)."""
+        return not self.buf and not self._held and not self._scan_parts
 
     def _ok_at(self, p: int) -> bool:
         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
-        snap = (self.fence, self.line, self.ticks)
+        snap = self._snap()
         self._track(self.buf[:p])
         ok = self._opener_ok()
-        self.fence, self.line, self.ticks = snap
+        self._restore(snap)
         return ok
+
+    def _opens_at(self, p: int) -> bool:
+        """self.buf[p] would open a call as `<tool_call>` does: in the reasoning at the start of a line outside code, in the answer
+        anywhere outside code (a fence, inline code, an indented block)."""
+        if self.state == "reasoning":
+            return self._ok_at(p)
+        snap = self._snap()
+        self._track(self.buf[:p])
+        ok = not self._in_code()
+        self._restore(snap)
+        return ok
+
+    def _callable(self, name: str) -> bool:
+        """#3075: may a call for `name` be a call?  A tool the request declared (or its Responses spelling); with
+        none declared, only where `declared_only` is off."""
+        if not self.schemas:
+            return not self.declared_only
+        return name in self.schemas or name in self.aliases or self.deferred
+
+    def _loose_open(self, after: str):
+        """#3441: `after` (text after a `<tool_call>`, whitespace dropped) opens a call in a drifted form that names a
+        declared tool -> (name, length of the opener); "wait" while it may still become one; None otherwise."""
+        m = _LOOSE_OPEN.match(after)
+        if m:
+            name = m.group(1)
+            return (name, m.end()) if self._callable(name) else None
+        if ">" in after or "\n" in after or not after.startswith("<"):
+            return None
+        if _LOOSE_PART.match(after):
+            bare = after[1:].strip().lstrip("=").strip()
+            if after[1:].lstrip().startswith(("=", "function")):
+                return "wait"
+            if any(k.startswith(bare) for k in list(self.schemas) + list(self.aliases) if isinstance(k, str)):
+                return "wait"
+        return None
 
     def _follower(self, after: str) -> str:
         """recover: what a `<tool_call>` followed (after whitespace) by `after` opens: "call" (`<function=`), "param"
@@ -988,8 +1592,10 @@ class OutputParser:
         while p >= 0:
             if self._ok_at(p):
                 gt = self.buf.find(">", p)
-                name = self.buf[p + len(FUNC_START):gt if gt >= 0 else len(self.buf)]
-                if gt < 0 and not any(c.isspace() for c in name):
+                raw_name = self.buf[p + len(FUNC_START):gt if gt >= 0 else len(self.buf)]
+                name = raw_name.strip()
+                name = self.aliases.get(name, name)
+                if gt < 0 and re.fullmatch(r"\s*[^<>\s]*\s*", raw_name):
                     return p, False
                 if gt >= 0 and name in self.schemas:
                     return p, True
@@ -1035,15 +1641,29 @@ class OutputParser:
                 self._line_parts.clear()
                 self._line_blocks = None
                 s = line.lstrip()
+                was_fenced = bool(self.fence)
                 if self.fence:
-                    if s.startswith(self.fence * 3):
+                    # #4702: a fence is closed only by a line of at least as many of the same character as opened it (CommonMark), so a
+                    # ``` example inside a ```` file stays inside it
+                    run = len(s) - len(s.lstrip(self.fence[0]))
+                    if run >= len(self.fence):
                         self.fence = ""
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0]
+                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
                 elif not s:
                     self.ticks = 0
                 else:
                     self.ticks += line.count("`")
+                # #4703: an indented (4 spaces or a tab) code block starts after a blank line and goes on until a line that is not indented
+                if was_fenced or self.fence:
+                    self._prev_blank = self._indented = False
+                elif not s:
+                    self._prev_blank = True
+                elif line.startswith(("    ", "\t")):
+                    self._indented = self._prev_blank or self._indented
+                    self._prev_blank = False
+                else:
+                    self._prev_blank = self._indented = False
             else:
                 if part:
                     self._line_parts.append(part)
@@ -1052,11 +1672,25 @@ class OutputParser:
     def _opener_ok(self) -> bool:
         """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
         inline code."""
-        return not self.fence and not self.line.strip() and self.ticks % 2 == 0
+        return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
+
+    def _in_indented_block(self) -> bool:
+        """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
+        return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
+
+    def _snap(self) -> tuple:
+        return (self.fence, self.line, self.ticks, self._prev_blank, self._indented)
+
+    def _restore(self, snap: tuple) -> None:
+        self.fence, self.line, self.ticks, self._prev_blank, self._indented = snap
+
+    def _reset_track(self) -> None:
+        self.fence, self.line, self.ticks = "", "", 0
+        self._prev_blank = self._indented = False
 
     def _in_code(self) -> bool:
-        """The text so far leaves the next character inside a code fence or inline code."""
-        return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1
+        """The text so far leaves the next character inside a code fence, inline code or an indented code block."""
+        return bool(self.fence) or (self.ticks + self.line.count("`")) % 2 == 1 or self._in_indented_block()
 
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
@@ -1070,6 +1704,18 @@ class OutputParser:
         if not after:
             return None
         return after[0] not in "\r\n"
+
+    def _stray_think_at(self) -> int:
+        """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
+        already ended at one; -1 for none.  A fence or backtick is no reason to keep it: the reasoning may have left
+        one open, and the answer's own tracking of code is wrong from there on."""
+        k = self.buf.find(THINK_END)
+        while k >= 0:
+            before = self.buf[:k]
+            if not (before.rsplit("\n", 1)[1] if "\n" in before else self.line + before).strip():
+                return k
+            k = self.buf.find(THINK_END, k + 1)
+        return -1
 
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
@@ -1088,26 +1734,99 @@ class OutputParser:
 
     def _reset_scan(self):
         self._call_end_checked = 0   # closing-tag search progress for the current wrapped call
+        self._function_end_checked = 0
+        self._scan_parts = []        # consumed call body, kept in chunks until the final call needs the whole text
         self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
-        self.ss = "name"             # name -> between -> str|raw -> ... -> done
+        self.ss = "name"             # name -> between -> str|raw -> ... -> function_done -> done
         self.scall = None            # the ToolCall being streamed (its id is reused by the final event)
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sheld: dict = {}        # #5493: the non-string parameters, sent when the call closes (a later write wins)
+        self.sset: set = set()       # #6032 R2: the parameters set so far (a damaged opener counts only for the others)
+        self.snames = None           # ... the declared ones not set yet, for the current value's end (recover only)
+        self.scloser = None          # #6032 R4: `</NAME>` when the current value was opened as the element `<NAME>`
+        self.spname = None
+        self.sraw_pname = ""
+        self.svstart = 0
+
+    def _restore_scan_body(self) -> None:
+        """Put compacted call text back before a structural walk or the final parse."""
+        if not self._scan_parts:
+            return
+        prefix = "".join(self._scan_parts)
+        shift = len(prefix)
+        self.buf = prefix + self.buf
+        self.sp += shift
+        if self.ss == "str" and self.sval_started:
+            self.svstart += shift
+        if self._call_end_checked >= 0:
+            self._call_end_checked += shift
+        if self._function_end_checked >= 0:
+            self._function_end_checked += shift
+        self._scan_parts.clear()
+
+    def _compact_scan_body(self) -> None:
+        """Move streamed, consumed call text out of the string that grows on every token."""
+        cut = self.sp
+        if self.ss == "str" and self.sval_started:
+            # the open string value is walked from its start (param_end over buf[svstart:]) each time a closer may have arrived: its text stays in
+            # self.buf, so only what lies before it can move out (cutting at sp left svstart negative: buf[svstart:] then read the end of the
+            # buffer, and the value's </parameter> was not seen once the scan position passed 4096)
+            cut = min(cut, self.svstart)
+        if cut < 4096:
+            return
+        self._scan_parts.append(self.buf[:cut])
+        self.buf = self.buf[cut:]
+        self.sp -= cut
+        if self.ss == "str" and self.sval_started:
+            self.svstart -= cut
+        if self._call_end_checked >= 0:
+            self._call_end_checked = max(0, self._call_end_checked - cut)
+        if self._function_end_checked >= 0:
+            self._function_end_checked = max(0, self._function_end_checked - cut)
+
+    def _function_end(self) -> int:
+        """Run the full function walk only when newly appended text contains a possible closer."""
+        start = max(0, self._function_end_checked - len(FUNC_END) + 1)
+        if self.buf.find(FUNC_END, start) < 0:
+            self._function_end_checked = len(self.buf)
+            return -1
+        self._restore_scan_body()
+        end = function_end(self.buf)
+        self._function_end_checked = -1 if end >= 0 else len(self.buf)
+        return end
+
+    def _call_names(self):
+        """#6032 R4 (recover): the declared parameters of the tool the call in self.buf names, for call_end's walk."""
+        if not self.recover:
+            return None
+        m = re.match(r"\s*<function=([^<>\n]*)>", self.buf)
+        if not m:
+            return None
+        name = m.group(1).strip()
+        name = self.aliases.get(name, name)
+        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        return set(props) or None
 
     def _wrapped_call_end(self) -> int:
         # Without a closing tag the structural walk cannot finish. Search only
         # newly appended text plus enough overlap for a tag split across feeds.
         # A literal closing tag inside a value needs structural disambiguation:
-        # once any candidate appears, keep the original full walk for this call.
-        # Recovery can rewrite the buffer, so it always uses the full walk.
-        if not self.recover and self._call_end_checked >= 0:
+        # once a candidate appears, restore compacted text for the structural walk. If it was a literal tag in a
+        # value, wait for another newly appended candidate instead of walking the unchanged body for every token.
+        if self._call_end_checked >= 0:
             start = max(0, self._call_end_checked - len(CALL_END) + 1)
             if self.buf.find(CALL_END, start) < 0:
                 self._call_end_checked = len(self.buf)
                 return -1
-            self._call_end_checked = -1
-        return call_end(self.buf)
+        self._restore_scan_body()
+        names = self._call_names()
+        end = call_end(self.buf, self._final, names=names)
+        # #4701: a complete closing sequence may be waiting for lookahead or finish(), not another closing tag.
+        pending = end < 0 and not self._final and call_end(self.buf, final=True, names=names) >= 0
+        self._call_end_checked = -1 if end >= 0 or pending else len(self.buf)
+        return end
 
     def _scan(self) -> list[Event]:
         """Advance the streaming view of the call body in self.buf (see stream_tools)."""
@@ -1123,10 +1842,14 @@ class OutputParser:
                 b = rest.find(">", a + 10) if a >= 0 else -1
                 if b < 0:
                     return out
-                name = rest[a + 10:b]
+                raw_name = rest[a + 10:b]
+                name = raw_name.strip()
+                name = self.aliases.get(name, name)
+                if raw_name != raw_name.strip() and name not in self.schemas:
+                    return out
                 self.scall = ToolCall(name=name, arguments={})
                 props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-                self.sdeclared = {k: (v or {}).get("type") for k, v in props.items()}
+                self.sdeclared = {k: declared_type(v) for k, v in props.items()}
                 out.append(Event("tool_start", call=self.scall))
                 args("{")
                 self.sp += b + 1
@@ -1134,23 +1857,67 @@ class OutputParser:
             elif self.ss == "between":
                 stripped = rest.lstrip()
                 self.sp += len(rest) - len(stripped)
-                if stripped.startswith("<parameter="):
-                    b = stripped.find(">")
-                    if b < 0:
+                got = None
+                if self.recover and (stripped.startswith(ARGS_START) or (stripped and ARGS_START.startswith(stripped))):
+                    # #6032 R3: the arguments as one JSON object: held until it is whole, then sent with the call's
+                    # other non-string values when it closes (as parse_tool_call reads it); a cut one sends nothing
+                    props = ((self.schemas.get(self.scall.name) or {}).get("parameters") or {}).get("properties") or {}
+                    whole = json_args(stripped, props) if stripped.startswith(ARGS_START) else None
+                    if whole is None:
                         return out
-                    pname = stripped[11:b]
-                    args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
-                    self.sfirst = False
-                    self.sp += b + 1
-                    if self.sdeclared.get(pname) == "string":
-                        args('"')
+                    for k, v in whole[0].items():
+                        self.sheld.pop(k, None)
+                        self.sheld[k] = v
+                        self.sset.add(k)
+                    self.sp += whole[1]
+                    continue
+                if self.recover and not stripped.startswith(FUNC_END):
+                    # #6032 R2: the opener parse_tool_call reads here (a damaged one of a declared parameter not set
+                    # yet, or the colon form); other text up to the next `<parameter=` is skipped, as there
+                    got = opener_at(stripped, set(self.sdeclared) - self.sset, self._final)
+                    if got == "pending":
+                        return out
+                    if got is None and not stripped.startswith("<parameter="):
+                        k = stripped.find("<parameter=")
+                        if k < 0:
+                            return out          # trailing text, or a tag still arriving: wait
+                        self.sp += k
+                        continue
+                if got is not None or stripped.startswith("<parameter="):
+                    if got is None:
+                        b = stripped.find(">")
+                        if b < 0:
+                            return out
+                        got = (param_name(stripped[11:b]), b + 1, None)  # #6032 R1: as parse_tool_call names it
+                    pname, length, inline = got
+                    self.sp += length
+                    self.sraw_pname = pname
+                    self.spname = pname
+                    self.snames = (set(self.sdeclared) - self.sset - {pname}) if self.recover else None
+                    # #6032 R4: a value opened as the element `<NAME>` may end at `</NAME>` (as parse_tool_call reads it)
+                    self.scloser = "</%s>" % pname if self.recover and pname and stripped.startswith("<%s>" % pname) else None
+                    if inline is not None:      # the colon form: its value is on the opener's line
+                        declared = self.sdeclared.get(pname) if pname else None
+                        v = coerce_value(inline, declared) if pname else _SKIP
+                        if v is not _SKIP and declared == "string":
+                            args(("" if self.sfirst else ",") + json.dumps(pname) + ":" + json.dumps(v))
+                            self.sfirst = False
+                            self.sset.add(pname)
+                        elif v is not _SKIP:
+                            self.sheld.pop(pname, None)
+                            self.sheld[pname] = v
+                            self.sset.add(pname)
+                        continue
+                    if pname is not None and self.sdeclared.get(pname) == "string":
+                        self.sset.add(pname)
+                        args(("" if self.sfirst else ",") + json.dumps(pname) + ':"')
+                        self.sfirst = False
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
                 elif stripped.startswith("</function>"):
-                    args("}")
                     self.sp += len("</function>")
-                    self.ss = "done"
+                    self.ss = "function_done"
                 else:
                     return out          # a tag still arriving (or trailing text): wait
             elif self.ss == "str":
@@ -1161,17 +1928,23 @@ class OutputParser:
                         self.sp += 1
                         rest = rest[1:]
                     self.sval_started = True
-                end = param_end(rest)
+                    self.svstart = self.sp
+                # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
+                closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
+                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
+                end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
                     value = rest[:end]
                     if value.endswith("\n"):
                         value = value[:-1]
                     args(json.dumps(value)[1:-1] + '"')
-                    self.sp += end + len(PARAM_END)
+                    self.sp += end + close_len(rest, end, self.scloser)
                     self.ss = "between"
                     continue
                 # an undecided </parameter> (-2) is held from its start, like a tag still arriving
-                safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
+                safe = min(k for k in (rest.find(c) for c in closers) if k >= 0) if end == -2 \
+                    else len(rest) - self._hold(rest, closers)
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -1179,7 +1952,10 @@ class OutputParser:
                     self.sp += safe
                 return out
             elif self.ss == "raw":
-                end = param_end(rest)
+                declared = self.sdeclared.get(self.sraw_pname)
+                end = param_end(rest, self._final, name=self.spname,         # the rule of parse_tool_call (#5493)
+                                allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
+                                closer=self.scloser)
                 if end < 0:
                     return out
                 value = rest[:end]
@@ -1187,26 +1963,33 @@ class OutputParser:
                     value = value[1:]
                 if value.endswith("\n"):
                     value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
-                args(json.dumps(v, ensure_ascii=False))
-                self.sp += end + len(PARAM_END)
+                v = coerce_value(value, declared) if self.sraw_pname is not None else _SKIP   # the note comes with the final call
+                if v is not _SKIP:
+                    # #5493: held until the call closes, so a parameter the model writes again (anywhere later in the
+                    # call) streams once, with the value the final call has (the later write), not as two JSON keys
+                    self.sheld.pop(self.sraw_pname, None)
+                    self.sheld[self.sraw_pname] = v
+                    self.sset.add(self.sraw_pname)
+                self.sp += end + close_len(rest, end, self.scloser)
                 self.ss = "between"
             else:
                 return out
 
     def _close_scan(self) -> list[Event]:
-        """A streamed call that ended without a clean </function>: close its JSON so clients can still parse it."""
+        """Close streamed JSON only after its call boundary has been confirmed."""
         out = []
         if self.scall is None or self.ss == "done":
             return out
         tail = ""
         if self.ss == "str":
             tail += '"'
-        elif self.ss == "raw":
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+        elif self.ss == "raw" and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
+            self.sheld.pop(self.sraw_pname, None)
+            self.sheld[self.sraw_pname] = self.buf[self.sp:].strip("\n")
+        for k, v in self.sheld.items():         # #5493: the non-string parameters, each once, the later write
+            tail += ("" if self.sfirst else ",") + json.dumps(k) + ":" + json.dumps(v, ensure_ascii=False)
+            self.sfirst = False
+        self.sheld = {}
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
@@ -1230,29 +2013,114 @@ class OutputParser:
                 start = text.find(tag[0], start + 1)
         return best
 
+    def _prefixed(self, fresh: int) -> str:
+        """#5409: a call written `<function=tools NAME>` (a space for the dot of `tools.NAME`) is the call NAME, and one written
+        `<function=tools>` (the bare prefix) is the one declared tool that takes the call's parameters.  Rewrites the complete
+        ones in self.buf to `<function=NAME>` and returns the tail of a call still arriving, which feed() holds back until the next
+        delta.  Only a declared name is ever the result; with none, or with two that fit, the text is left as it was.
+        `fresh`: the length of the text just added; only the end of the buffer (that and a little before it) can hold a new match,
+        so a long call is not scanned again with every token."""
+        held = self._opener(fresh)
+        start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
+        buf = self.buf[start:]
+        if "<function=" in buf:
+            def spaced(m):
+                name = m.group(2).strip()
+                return f"<function={name}>" if name in self.schemas else m.group(0)
+            buf = _PREFIX_SPACED.sub(spaced, buf)
+            m = _PREFIX_PART.search(buf)
+            if m and not held:
+                held, buf = buf[m.start():], buf[:m.start()]
+            if self.recover:
+                def bare(m):
+                    body = m.group(3)
+                    names = re.findall(r"<parameter=\s*([^<>\s]+?)\s*>", body)
+                    tool = None if m.group(2) in self.schemas else self._tool_by_params(names)
+                    return f"{m.group(1)}<function={tool}>{body}</function>" if tool else m.group(0)
+                buf = _PREFIX_BARE.sub(bare, buf)
+                m = _PREFIX_BARE_OPEN.search(buf)
+                if m and m.group(1) not in self.schemas and not held and len(buf) - m.start() <= RCALL_MAX:
+                    held, buf = buf[m.start():], buf[:m.start()]
+            if buf != self.buf[start:]:
+                self.buf = self.buf[:start] + buf
+        return held
+
+    def _opener(self, fresh: int) -> str:
+        """#5276: `<toolcall>` / `<tool-call>` (the opener written as text, misspelled) followed by `<function=NAME>` of a declared
+        tool is `<tool_call>`, where a `<tool_call>` would open a call (in the reasoning the start of a line, outside code; in the
+        answer outside code).  Prose that names the misspelled tag, or any other follower, is left as it was.  Returns the tail of
+        an opener still arriving (held back by feed)."""
+        start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
+        if "<tool" not in self.buf[start:]:
+            return ""
+        buf = self.buf
+        pos, out = start, []
+        for m in _MISSPELT_OPEN.finditer(buf, start):
+            name = m.group(2).strip()
+            name = self.aliases.get(name, name)
+            if name in self.schemas and self._opens_at(m.start()):
+                out.append(buf[pos:m.start()] + CALL_START + m.group(1) + FUNC_START + m.group(2) + ">")
+                pos = m.end()
+        buf = buf[:start] + "".join(out) + buf[pos:] if out else buf
+        held = ""
+        m = _MISSPELT_PART.search(buf, start)
+        tail = buf[m.start():] if m else ""
+        if not tail:                                        # the opener itself still arriving: a prefix of `<toolcall>`
+            for k in range(min(len(buf), 11), 5, -1):
+                if any(w.startswith(buf[-k:]) for w in ("<toolcall>", "<tool-call>")) and buf[-k:] != "<tool_":
+                    tail = buf[-k:]
+                    break
+        if tail:
+            held, buf = tail, buf[:len(buf) - len(tail)]
+        self.buf = buf
+        return held
+
+    def _tool_by_params(self, names: list[str]) -> str | None:
+        """The one declared tool whose properties hold every one of `names` and whose required parameters are all in them."""
+        found = []
+        for tname, schema in self.schemas.items():
+            params = (schema or {}).get("parameters") or {}
+            props = params.get("properties") or {}
+            if names and all(n in props for n in names) and all(r in names for r in params.get("required") or []):
+                found.append(tname)
+        return found[0] if len(found) == 1 else None
+
     def feed(self, delta: str) -> list[Event]:
+        if self._held:
+            delta, self._held = self._held + delta, ""
         self.buf += delta
+        if self.schemas and delta:
+            self._held = self._prefixed(len(delta))
+        return self._feed()
+
+    def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
             if self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 body = self.buf[len(CALL_START):]
-                end, think = call_end(body), body.find(THINK_END)
+                end, think = call_end(body, hold=False), body.find(THINK_END)
+                drop = len(CALL_END)
+                f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
+                if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
+                    end, drop = f, 0
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
                         name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
-                        if name in self.schemas:
-                            call = parse_tool_call(body[:end], self.schemas.get(name))
+                        name = self.aliases.get(name, name)
+                        if self._callable(name):
+                            call = parse_tool_call(body[:end], self.schemas.get(name), self.notes, recover=self.recover)
+                            call.name = name
                     except ValueError:
                         pass
-                    raw = self.buf[:len(CALL_START) + end + len(CALL_END)]
+                    raw = self.buf[:len(CALL_START) + end + drop]
                     if call is not None or self.pending:
                         self.pending.append([raw, call])    # settled by what follows it (see __init__)
                     else:
                         out.append(Event("reasoning", self._track(raw)))
-                    self.buf = body[end + len(CALL_END):]
+                    self.buf = body[end + drop:]
                     self.state = "reasoning"
                 elif think >= 0:                     # the thinking ended inside it: it never was a call
                     out += self._release(False)
@@ -1316,8 +2184,8 @@ class OutputParser:
                 if i:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
                 self.buf = self.buf[i + len(THINK_END):]
-                self.state, self.lead = "content", True
-                self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+                self.state, self.lead, self.after_think = "content", True, True
+                self._reset_track()                               # the answer's own text starts here
             elif self.state == "content":
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
@@ -1326,6 +2194,19 @@ class OutputParser:
                         return out
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(CALL_START)
+                stray = self._stray_think_at() if self.after_think else -1
+                if stray >= 0 and (i < 0 or stray < i):
+                    # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
+                    # line of its own), and this is the one that ends it.  What came between was reasoning, already sent
+                    # as the answer; the tag is dropped and the text after it starts over, so a call that follows is
+                    # not taken for a quote by the code fence or backtick the reasoning left open.
+                    if stray:
+                        out.append(Event("content", self._track(self.buf[:stray])))
+                    self.buf = self.buf[stray + len(THINK_END):]
+                    self._reset_track()
+                    self.lead = True
+                    self.stray_think += 1
+                    continue
                 b, decided = self._bare_opener() if self.recover and self.schemas else (-1, False)
                 if b >= 0 and (i < 0 or b < i):
                     # recover: <function=NAME> alone at the start of a line - the call without its <tool_call>.
@@ -1344,7 +2225,7 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.after_think else (CALL_START,))
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
@@ -1358,10 +2239,10 @@ class OutputParser:
                     return out
                 # #1058: an opener inside a code fence or inline code is text (a quoted example), never a call.  The
                 # text before it decides, so streamed and whole outputs agree.  Mid-sentence openers still count.
-                snap = (self.fence, self.line, self.ticks)
+                snap = self._snap()
                 self._track(self.buf[:i])
                 in_code = self._in_code()
-                self.fence, self.line, self.ticks = snap
+                self._restore(snap)
                 if in_code:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
@@ -1370,7 +2251,46 @@ class OutputParser:
                 # it is prose that names the format ("I'll use a <tool_call> block") - content, not a malformed call
                 # that ends the request.  Until its follower has arrived it is held, like a partial tag.
                 after = self.buf[i + len(CALL_START):].lstrip()
+                if self.recover and self.schemas and after.startswith("<i"):
+                    # #5969 (recover): Claude's `<invoke name="NAME">` dialect for a declared tool, its opener ending its
+                    # line: held whole as the "invoke" state reads it (a cut one, an undeclared name, or prose that only
+                    # names the tag - more text on the opener's line - stays the text it is)
+                    m = _INVOKE_OPEN.match(after)
+                    line_end = after[m.end():].lstrip(" \t")[:1] if m else ""
+                    if m and not line_end:
+                        return out                       # what follows the opener decides
+                    if m and line_end == "\n" and self._callable(m.group(1)):
+                        if i and self.buf[:i].strip():
+                            out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                        self.buf = self.buf[i + len(CALL_START):]
+                        self.state = "invoke"
+                        continue
+                    if not m and _INVOKE_PART.match(after) and "\n" not in after:
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                            self.buf = self.buf[j:]
+                        return out
+                if self.schemas and not after.startswith(FUNC_START):
+                    loose = self._loose_open(after)
+                    if loose == "wait":                  # may still become one: held like a partial tag
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                            self.buf = self.buf[j:]
+                        return out
+                    if loose:                            # #3441: `<=NAME>` etc. is `<function=NAME>`
+                        at = len(self.buf) - len(after)
+                        self.buf = self.buf[:at] + FUNC_START + loose[0] + ">" + after[loose[1]:]
+                        continue
                 kind = self._follower(after) if self.recover else None
+                if (after.startswith("<") and kind is None and not FUNC_START.startswith(after)
+                        and not after.startswith(FUNC_START)):
+                    self.unread += 1
                 if kind in ("param", "json"):
                     if i and self.buf[:i].strip():
                         out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
@@ -1383,11 +2303,25 @@ class OutputParser:
                     continue
                 if kind == "wait":
                     after = ""
-                if after and not after.startswith(FUNC_START) and not FUNC_START.startswith(after):
+                cut = re.match(r"<function=([^<>\s]+)[ \t]*\n", after) if self.recover else None
+                if cut and self.aliases.get(cut.group(1), cut.group(1)) in self.schemas:
+                    # #6032 R6 (recover): `<function=NAME` + line break - the `>` left out - of a declared tool
+                    at = len(self.buf) - len(after)
+                    self.buf = self.buf[:at] + FUNC_START + cut.group(1) + ">\n" + after[cut.end():]
+                    continue
+                is_call = re.match(r"<function=(\s*[^<>\s]+\s*)>", after)
+                if is_call:
+                    raw_name = is_call.group(1)
+                    name = raw_name.strip()
+                    name = self.aliases.get(name, name)
+                    if raw_name != raw_name.strip() and name not in self.schemas:
+                        is_call = None     # only declared names gain whitespace normalization
+                is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
+                if not is_call and not is_partial:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
-                if not after.startswith(FUNC_START):
+                if not is_call:
                     j = i
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
@@ -1395,6 +2329,25 @@ class OutputParser:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
+                if self.schemas or self.declared_only:
+                    # #3075: a call counts only for a declared tool; the name must be complete to tell
+                    gt = after.find(">")
+                    nl = after.find("\n")
+                    if gt < 0 and nl < 0:
+                        j = i
+                        while j > 0 and self.buf[j - 1] == "\n":
+                            j -= 1
+                        if j > 0:
+                            out.append(Event("content", self._track(self.buf[:j])))
+                            self.buf = self.buf[j:]
+                        return out
+                    if gt >= 0 and (nl < 0 or gt < nl) and not self._callable(after[len(FUNC_START):gt].strip()):
+                        self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
+                        if len(self.unread_names) < 5:
+                            self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
+                        out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                        self.buf = self.buf[i + len(CALL_START):]
+                        continue
                 if i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
@@ -1412,10 +2365,39 @@ class OutputParser:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]
                 self.state, self.lead = "content", call is not None
+            elif self.state == "invoke":
+                # #5969 (recover): `<invoke name="T">` + `<parameter name="K">V</parameter>` ... `</invoke>`, its
+                # `</tool_call>` after it or left out at the end of the output: read in the template's form; a body that
+                # does not read, or one the output ends inside, is the text it is
+                m = _INVOKE_END.search(self.buf)
+                if m is None:
+                    return out                          # not whole yet; at the end, finish() returns it as text
+                rest = self.buf[m.end():]
+                tail = rest.lstrip()
+                if not tail and not self._final:
+                    return out                          # its `</tool_call>` may still come
+                if tail and CALL_END.startswith(tail) and not self._final:
+                    return out
+                drop = len(rest) - len(tail) + len(CALL_END) if tail.startswith(CALL_END) else 0
+                raw = self.buf[:m.end()]
+                call = None
+                try:
+                    name = _INVOKE_OPEN.match(raw.lstrip()).group(1)
+                    name = self.aliases.get(name, name)
+                    call = parse_tool_call(invoke_to_template(raw), self.schemas.get(name), self.notes, recover=True)
+                    call.name = name
+                except (ValueError, AttributeError):
+                    call = None
+                if call is None:
+                    out.append(Event("content", self._track(CALL_START + raw + (CALL_END if drop else ""))))
+                else:
+                    out.append(Event("tool_call", call=call))
+                self.buf = self.buf[m.end() + drop:]
+                self.state, self.lead = "content", call is not None
             else:
                 drop = None
                 if self.bare:                       # no wrapper: the call ends at its </function>; a stray
-                    i = function_end(self.buf)      # </tool_call> after it is the wrapper's closer, dropped
+                    i = self._function_end()        # </tool_call> after it is the wrapper's closer, dropped
                     if i >= 0:
                         after = self.buf[i:].lstrip()
                         if after.startswith(CALL_END):
@@ -1426,9 +2408,12 @@ class OutputParser:
                     i = self._wrapped_call_end()
                     if i >= 0:
                         drop = len(CALL_END)
-                    if self.recover:                # a batch in one wrapper: the next call follows this one's
-                        f = function_end(self.buf)  # </function> (or opens as <parameter=NAME>)
-                        nxt = self.buf[f:].lstrip() if f >= 0 else ""
+                    # Only a following call opener confirms an omitted wrapper closer.
+                    f = self._function_end()
+                    nxt = self.buf[f:].lstrip() if f >= 0 else ""
+                    if re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", nxt):
+                        i, drop = f, 0
+                    if self.recover:                # a batch in one wrapper: the next call follows </function>
                         if nxt.startswith(PARAM_START) and self._follower(nxt) == "param":
                             at = len(self.buf) - len(nxt)
                             self.buf = self.buf[:at] + FUNC_START + nxt[len(PARAM_START):]
@@ -1438,12 +2423,15 @@ class OutputParser:
                 if self.stream_tools:
                     if i >= 0:
                         whole, self.buf = self.buf, self.buf[:i]     # scan only the body
+                        final, self._final = self._final, True       # #5040: its end is known, so no closing tag is still arriving
                         out += self._scan()
                         out += self._close_scan()
-                        self.buf = whole
+                        self.buf, self._final = whole, final
                     else:
                         out += self._scan()
                 if i < 0 or drop is None:
+                    if self.stream_tools:
+                        self._compact_scan_body()
                     return out
                 body = self.buf[:i]
                 self.buf = self.buf[i + drop:]
@@ -1458,6 +2446,29 @@ class OutputParser:
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
+        self._restore_scan_body()               # #4686: the call body moved out while it streamed comes back first
+        if self._held:
+            self.buf, self._held = self.buf + self._held, ""
+        if self.buf and self.state in ("call", "rcall", "invoke"):
+            self._final = True                  # #4701: a call held after its closing tags (could a file's text go on?) is whole now
+            out += self.feed("")
+        # The final feed may compact a still-incomplete streamed call again.
+        self._restore_scan_body()
+        if self.state == "rcall" and reason in (None, "stop"):
+            # #4427: a call in the reasoning whose `</function>` is the end of the output (the `</tool_call>` left out)
+            # is as whole as one in the answer: it waits for the turn's end like the others
+            body = self.buf[len(CALL_START):]
+            f = function_end(body)
+            name = body.lstrip()[len(FUNC_START):].split(">", 1)[0].strip() if f >= 0 else ""
+            name = self.aliases.get(name, name)
+            if f >= 0 and not body[f:].strip() and self._callable(name):
+                try:
+                    call = parse_tool_call(body[:f], self.schemas.get(name), self.notes, recover=self.recover)
+                    call.name = name
+                    self.pending.append([self.buf, call])
+                    self.buf, self.state = "", "reasoning"
+                except ValueError:
+                    pass
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
         if self.state == "call" and self.bare and function_end(self.buf) >= 0:
@@ -1470,8 +2481,20 @@ class OutputParser:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
-            if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
-                out.append(Event("tool_call", call=self.scall))
+            if self.ss == "function_done" and not self.buf[self.sp:].strip() and reason in (None, "stop"):
+                # A natural end immediately after </function> retains native streaming recovery.
+                out += self._close_scan()
+                call = self.scall
+                try:            # the final event carries the call's arguments, as the one _finish_call sends does
+                    call = parse_tool_call(self.buf, self.schemas.get(call.name), self.notes, recover=self.recover)
+                    call.name, call.id = self.scall.name, self.scall.id
+                except ValueError as e:
+                    if "no readable parameter" in str(e):
+                        call = None             # #6032 R5: never run with no arguments (it stays announced, unfinished)
+                if call is not None:
+                    out.append(Event("tool_call", call=call))
+            elif self.ss == "function_done":
+                out.append(Event("content", self._track(CALL_START + self.buf)))
             self.buf = ""
             self._reset_scan()
             return out
@@ -1480,7 +2503,7 @@ class OutputParser:
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
-            text = CALL_START + self.buf if self.state in ("call", "json") and not self.bare else self.buf
+            text = CALL_START + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
             out.append(Event(kind, text))
             self.buf = ""
         return out
@@ -1488,10 +2511,15 @@ class OutputParser:
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
         parse is the text it is instead of an error that ends the request."""
-        name = body.strip()[len(FUNC_START):].split(">", 1)[0].strip()
+        raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
+        name = raw_name.strip()
+        name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
         try:
-            call = parse_tool_call(body, self.schemas.get(name))
+            if raw_name != raw_name.strip() and name not in self.schemas:
+                raise ValueError("whitespace tool name is not declared")
+            call = parse_tool_call(body, self.schemas.get(name), self.notes, recover=self.recover)
+            call.name = name
         except ValueError:
             if not self.recover:
                 raise
@@ -1503,3 +2531,24 @@ class OutputParser:
         self._reset_scan()
         self.state, self.lead = "content", True
         return [Event("tool_call", call=call)]
+
+
+class JsonOutputParser(OutputParser):
+    """The parser for a model whose chat template tells it to write each call as JSON inside the wrapper:
+    `<tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call>` (Qwen3, Hermes).  OutputParser already reads that form, but only
+    as a recovery for a model that drifted off the XML form; for a JSON template it is the form itself, so it is read whether or
+    not the server's tool_call_recovery is on.  Everything else (reasoning, code fences, declared-tool rules) is OutputParser's."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+
+
+def parser_for_template(source: str | None):
+    """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
+    the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
+    here reads keep OutputParser (the same class as before this existed).  DeepSeek's DSML parser is chosen by the model family
+    (Service.set_family), not here."""
+    from serve import toolformat
+    return JsonOutputParser if toolformat.tool_format(source or "") == "json" else OutputParser

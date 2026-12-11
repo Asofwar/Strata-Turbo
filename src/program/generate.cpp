@@ -26,6 +26,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_disk.hpp"
 #include "strata/core/session_save_reclaim.hpp"
@@ -789,7 +790,7 @@ struct Options {
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
     /// --lookup-max-t N (opt-in, 0 = the --spec + 2 rule; zsariboga/Strata): prompt-lookup windows up to N tokens
-    /// (<= kVerifyMaxT) while the MTP keeps its --spec windows.  A copy-heavy turn (an edit that rewrites a file)
+    /// (<= kVerifyLongT, 16: past 8 on one CUDA stage only) while the MTP keeps its --spec windows.  A copy-heavy turn (an edit that rewrites a file)
     /// accepts nearly every lookup draft, so its decode is bound by the window length.  Each window size is a graph of
     /// its own (~20-35 MiB of VRAM), so only --lookup-sizes get one past the MTP's sizes; a size whose graph finds no
     /// VRAM is dropped.
@@ -958,7 +959,7 @@ void usage() {
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
-                 "  --lookup-max-t N     opt-in: prompt-lookup windows up to N (<= 8) tokens (the MTP keeps --spec);\n"
+                 "  --lookup-max-t N     opt-in: prompt-lookup windows up to N (<= 16) tokens (the MTP keeps --spec);\n"
                  "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
                  "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N)\n"
                  "  --spec N             the MTP drafter's verify window: how many tokens it proposes per check (setup\n"
@@ -3326,7 +3327,20 @@ int main(int argc, char** argv) {
     // --lookup-max-t N (opt-in): lookup windows up to N tokens, the MTP's stay at --spec
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-        o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyMaxT));
+        // past kVerifyMaxT (up to kVerifyLongT): one-conversation windows on one CUDA stage only - a layer split's
+        // hand-off buffers, --batch slots and the pipelined windows hold kVerifyMaxT rows
+        int long_cap = strata::kernels::kVerifyLongT;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+        long_cap = strata::kernels::kVerifyMaxT;
+#endif
+        if (!o.layer_split.empty() || o.batch != 0 || o.pipeline_windows > 0) long_cap = strata::kernels::kVerifyMaxT;
+        if (o.lookup_max_t > long_cap) {
+            std::fprintf(stderr, "strata generate: --lookup-max-t %d is held to %d here (windows past %d tokens need one "
+                                 "CUDA stage, no --batch, no --layer-split, no --pipeline-windows)\n",
+                         o.lookup_max_t, long_cap, (int) strata::kernels::kVerifyMaxT);
+            o.lookup_max_t = long_cap;
+        }
+        o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
     }
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
     // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
@@ -5632,7 +5646,9 @@ int main(int argc, char** argv) {
         const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
-        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT : o.spec;
+        // (--lookup-max-t past kVerifyMaxT: the drafter keeps kVerifyMaxT rows, MtpDrafter::draft_long catches a longer
+        // window up in parts)
+        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT : std::min(o.spec, strata::kernels::kVerifyMaxT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
@@ -9075,7 +9091,7 @@ int main(int argc, char** argv) {
         // the widest window; a request without penalties gets a null buffer and takes the byte-for-byte
         // neutral path (no upload, no buffer handed to the sampler).
         constexpr int kPenaltyWindowCap = 4096;
-        constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) strata::kernels::kVerifyMaxT;
+        constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) strata::kernels::kVerifyLongT;
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -11496,7 +11512,7 @@ int main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
-        std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        std::printf("READY %lld stop hold\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -12662,6 +12678,10 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // hold=N:ID (the server's thinking budget, GEN only): end the request after N emitted tokens unless token ID
+            // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
+            // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
+            long long req_hold_n = -1, req_hold_id = -1;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -12699,6 +12719,15 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "hold") {
+                        char* he = nullptr;
+                        const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
+                        if (he != nullptr && *he == ':' && hn > 0) {
+                            char* ie = nullptr;
+                            const long long hid = std::strtoll(he + 1, &ie, 10);
+                            if (ie != he + 1 && *ie == '\0' && hid >= 0) { req_hold_n = hn; req_hold_id = hid; }
+                        }
+                    }
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -14757,6 +14786,13 @@ int main(int argc, char** argv) {
             consumed.reserve((size_t) (n + max_new + S));
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             const char* finish = "length";
+            // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
+            bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
+            auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+            // #4677 (opt-in here, STRATA_SERVE_STOP_BOUND=1): a request commits only the rows it can emit, so the parked
+            // snapshot is what the client got.  A hold always bounds its own request (the server's next pass continues from it)
+            static const bool stop_bound = strata::core::serve_stop_bound_on(std::getenv("STRATA_SERVE_STOP_BOUND"));
+            auto is_eos_tok = [&](int32_t y) { return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end(); };
 #if defined(_WIN32)
             // STRATA_TEST_TRIM_WS=1 (a test switch): empty the process working set before each decode, as Windows does
             // to a process when RAM runs short (a long prompt's allocations can be what makes it short).  Pages stay in
@@ -14855,7 +14891,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: a request with %s decodes serially\n",
                                  pl_serial);
             }
-            if (pl_want && pl_serial == nullptr && !cancelled && produced_n < max_new) {
+            if (pl_want && pl_serial == nullptr && !cancelled && produced_n < cap_now()) {
                 pl_ran = true;
                 if (!pl_prepare(err)) {
                     std::printf("ERR %s\n", err.c_str());
@@ -15338,6 +15374,10 @@ int main(int argc, char** argv) {
                     chain_kind = 0;
                     int a = 0;
                     while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    if (stop_bound || hold_on)
+                        a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
+                                                               hold_on ? req_hold_n : -1, req_hold_id, outp.data()),
+                                                           outp.data(), is_eos_tok) - 1;
                     if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
@@ -15348,8 +15388,9 @@ int main(int argc, char** argv) {
                     dec_T += A.T;
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
-                    for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
+                    for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
                         tok_line(outp[(size_t) i]);
+                        if (hold_on && (int64_t) outp[(size_t) i] == req_hold_id) hold_on = false;
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
@@ -15359,7 +15400,7 @@ int main(int argc, char** argv) {
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
-                    const bool last = nf || eos || produced_n >= max_new || stop_req.load();
+                    const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
                         const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
@@ -15493,7 +15534,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata pipeline calibration (p_on decile: on/scored):%s\n", cal.c_str());
                 }
             }
-            while (!pl_ran && !cancelled && produced_n < max_new) {
+            while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = use_mtp ? S_mtp_r : 1;   // no --mtp: one token a round unless a lookup draft fires
                 if (use_mtp && req_spec_min_p > 0.0) {
                     T = 1;
@@ -15832,6 +15873,11 @@ int main(int argc, char** argv) {
                             break;
                         }
                 }
+                // a merged window commits every row (prompt rows); otherwise the rows this request cannot emit stay out
+                if ((stop_bound || hold_on) && !merged)
+                    a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
+                                                           hold_on ? req_hold_n : -1, req_hold_id, outv.data()),
+                                                       outv.data(), is_eos_tok) - 1;
                 {
                     const int a = a_drafts;
                     if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
@@ -15881,8 +15927,9 @@ int main(int argc, char** argv) {
                 first_window = false;
                 const Clock::time_point te1 = Clock::now();
                 bool eos = false;
-                for (int i = merged ? a : 0; i <= a && produced_n < max_new && !eos; ++i) {   // (merged: row T-1 only)
+                for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     tok_line(outv[(size_t) i]);
+                    if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -15900,10 +15947,10 @@ int main(int argc, char** argv) {
                 }
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
-                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
+                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                const bool drafted = !use_mtp || eos || produced_n >= cap_now() ||
+                                     mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -15937,6 +15984,8 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+            // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
+            if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && produced_n < max_new) finish = "hold";
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!ver.wait_commit(err)) {
@@ -17429,7 +17478,7 @@ int main(int argc, char** argv) {
                 break;
             }
             const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+                                 mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
