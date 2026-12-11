@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import unittest
 from pathlib import Path
 
@@ -99,52 +98,6 @@ class GpuFitRule(unittest.TestCase):
         self.assertIn("RTX 3070 Ti + RAM", r["options"][0]["summary"])
         r2 = G.options(44.0, 32.0, [card(0, "RTX 3060", 10)])
         self.assertIn("read from the SSD", r2["options"][0]["words"])
-
-    def test_the_constants_equal_the_apps(self):
-        text = (ROOT / "apps" / "host" / "src" / "lib" / "native-fit.ts").read_text(encoding="utf-8")
-        m = re.search(r"const DENSE_GB = (\d+), SYSTEM_ROOM_GB = (\d+), DENSE_EXTRA_GB = (\d+)", text)
-        self.assertIsNotNone(m)
-        self.assertEqual((G.DENSE_GB, G.SYSTEM_ROOM_GB, G.DENSE_EXTRA_GB), tuple(float(x) for x in m.groups()))
-
-    def test_fit_matches_the_launch_catalog_port_of_native_fit(self):
-        from strata_cli.launch.catalog import fit_on
-        for ram, vram in ((62, 16), (32, 10), (16, 0), (128, 24)):
-            a = fit_on({"memory_gb": 44.0}, ram, vram)
-            b = G.fit(44.0, ram, vram)
-            self.assertAlmostEqual(a["spillGb"], b["spill_gb"])
-            self.assertAlmostEqual(a["vramUseGb"], b["vram_use_gb"])
-            self.assertAlmostEqual(a["ramUseGb"], b["ram_use_gb"])
-
-
-class GpuFitInTheModelList(unittest.TestCase):
-    """The app reads the options from the model list (tools/strata_mcp.py model_table): the same rule, nothing duplicated in the UI."""
-
-    def setUp(self):
-        from tests.terminal.launch_support import Home
-        self.home = Home().__enter__()
-        self.addCleanup(self.home.__exit__, None, None, None)
-
-    def sizes(self, hw):
-        from tests.terminal.launch_support import catalog
-        table = catalog(hw).strata.model_table(hw)
-        return {s["model"]: s for f in table for s in f["sizes"]}
-
-    def test_two_cards_give_options_on_every_model(self):
-        from tests.terminal.launch_support import HW_2X16
-        s = self.sizes(HW_2X16)["IQ3_XXS"]
-        res = s["gpu_options"]
-        self.assertEqual([o["key"] for o in res["options"]][:2], ["single", "split"])
-        self.assertEqual(res["recommended"], "single")
-
-    def test_one_card_has_no_choice_to_show(self):
-        from tests.terminal.launch_support import HW_12
-        self.assertIsNone(self.sizes(HW_12)["IQ3_XXS"]["gpu_options"])
-
-    def test_an_integrated_chip_beside_one_card_is_no_choice(self):
-        from tests.terminal.launch_support import HW_2X16
-        hw = dict(HW_2X16)
-        hw["gpus"] = [dict(HW_2X16["gpus"][0]), {"index": 1, "name": "AMD Radeon Graphics", "vram_gb": 16.0, "usable": False, "uma": True, "problem": "integrated graphics"}]
-        self.assertIsNone(self.sizes(hw)["IQ3_XXS"]["gpu_options"])
 
 
 if __name__ == "__main__":

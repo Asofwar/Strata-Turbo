@@ -136,8 +136,6 @@ def parser() -> argparse.ArgumentParser:
                                    help="the component folder (default: STRATA_COMPONENTS_DIR or the per-user folder)")
     components_engine.add_argument("--full", action="store_true", help="hash every file, not only the entrypoint")
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
-    from strata_cli import update_cmd
-    update_parsers = update_cmd.add_parsers(sp, components_sp)
     models = sp.add_parser("models", help="inspect setup-written local model run configs")
     models_sp = models.add_subparsers(dest="models_command", required=True)
     models_list = models_sp.add_parser("list", help="list local installed-model config candidates")
@@ -473,8 +471,6 @@ def parser() -> argparse.ArgumentParser:
 
     tune_commands.add_tune_auto(tune_sp)
     tune_commands.add_presets(sp)
-    from strata_cli.launch import cmd as launch_cmd
-    launch_cmd.add_parsers(sp)
     monitor_commands.add_status(sp)
     monitor_commands.add_monitor(sp)
     monitor_commands.add_logs(sp)
@@ -497,7 +493,7 @@ def parser() -> argparse.ArgumentParser:
                      profile_source, profile_edit, profile_history, profile_rollback, doctor,
                      components_verify, models_list, models_inspect, models_import, calibrate,
                      runtime_start, runtime_status, runtime_verify, runtime_stop, runtime_cleanup, runtime_restart,
-                     *ops_items, bench_run, bench_report, bench_compare, code_sessions, *update_parsers):
+                     *ops_items, bench_run, bench_report, bench_compare, code_sessions):
         one_shot.add_argument("--json", action="store_true", help="alias for --output json")
         one_shot.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
                               help="suppress human informational output")
@@ -578,7 +574,7 @@ def _models(a: argparse.Namespace) -> int:
             where = ", ".join(result.get("install_dirs") or [result["install_dir"]])
             lines = [f"No installed models found. Looked in: {where}. "
                      "If your models are somewhere else, add --install-dir FOLDER (the folder with the strata-*.json files), "
-                     "or run `strata launch` to set one up."]
+                     "or run SETUP.bat / ./setup.sh to set one up."]
         return _success(result, machine=a.output == "json", human="\n".join(lines))
     result = models.inspect(a.model_id, a.install_dir)
     item = result["model"]
@@ -589,9 +585,34 @@ def _models(a: argparse.Namespace) -> int:
                     f"issues: {len(result['components']['issues'])}")
 
 
+ISSUE_WORDS = {
+    "multiple_model_groups": "the folder holds more than one model",
+    "incomplete_or_invalid_shard_set": "some shards are missing",
+    "unrecognized_or_unsupported_model_variant": "this is not a model size Strata knows",
+    "unsupported_or_missing_architecture": "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)",
+    "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
+    "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
+}
+
+
+def plain_issue(code: str) -> str:
+    """One problem from the GGUF preview, in words (it may be `file.gguf: GGUF shard is not a nonempty regular file` and the like)."""
+    if code in ISSUE_WORDS:
+        return ISSUE_WORDS[code]
+    low = code.lower()
+    if "not a nonempty regular file" in low or "unreadable" in low:
+        return "a file is empty, unreadable or not a regular file"
+    if "does not begin with a gguf header" in low or "header version" in low:
+        return "a file is not a GGUF model file"
+    if "unsupported_architecture" in low:
+        return "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)"
+    if "symlink" in low:
+        return "a file is a shortcut (symbolic link); point at the real file"
+    return code.replace("_", " ")
+
+
 def _import_problem(plan: dict) -> str:
     """Why `models import --plan` refused, in plain words (the codes stay in --output json)."""
-    from strata_cli.launch.runner import plain_issue
     issues = [str(x) for x in plan.get("issues") or []]
     if "multiple_model_groups" in issues:                    # several models in one folder: "not a size Strata knows" would only confuse
         issues = [x for x in issues if x != "unrecognized_or_unsupported_model_variant"]
@@ -1955,15 +1976,14 @@ def _install(a: argparse.Namespace) -> int:
     if not installer.is_file():
         return _error("this folder has no installer (setup.py). Engines, models and updates are installed from a "
                       "full Strata folder with SETUP.bat / ./setup.sh and UPDATE.bat / ./update.sh; "
-                      "set STRATA_INSTALL_DIR to that folder to run it from here. To update the engine and Control "
-                      "from the signed update feed, run `strata update`", 5)
+                      "set STRATA_INSTALL_DIR to that folder to run it from here", 5)
     extra = [x for x in a.setup_args if x != "--"]
     env = dict(os.environ)
     if (ROOT / "python").is_dir() and (ROOT / "VERSION").is_file():
         # the Terminal bundle: its installer only downloads and prepares the model (no pip, no engine fetch, no compiler)
         env["STRATA_CONTROL_INSTALL"] = "1"
-        from strata_cli.launch.catalog import install_root
-        env.setdefault("STRATA_INSTALL_DIR", str(install_root()))
+        from strata_control import discovery
+        env.setdefault("STRATA_INSTALL_DIR", str(discovery.find_install(here=ROOT)[0]))
     return subprocess.call([sys.executable, str(installer), "--update" if a.update else "--setup", *extra],
                            cwd=str(installer.parent), env=env)
 
@@ -2013,9 +2033,6 @@ def _run(a: argparse.Namespace) -> int:
             return _components_backends(a)
         if a.command == "components" and a.components_command == "engine":
             return _components_engine(a)
-        if a.command == "update" or (a.command == "components" and a.components_command in ("update", "rollback")):
-            from strata_cli import update_cmd
-            return update_cmd.run(a)
         if a.command in ("doctor", "components"):
             return _doctor(a)
         if a.command == "models":
@@ -2028,9 +2045,6 @@ def _run(a: argparse.Namespace) -> int:
             return _timeskip(a)
         if a.command == "presets":
             return tune_commands.presets_command(a)
-        if a.command in ("launch", "connect"):
-            from strata_cli.launch import cmd as launch_cmd
-            return launch_cmd.run_launch(a) if a.command == "launch" else launch_cmd.run_connect(a)
         if a.command == "tune":
             return _tune(a)
         if a.command == "runtime":
@@ -2102,10 +2116,6 @@ def main(argv: list[str] | None = None) -> int:
     a, extras = ap.parse_known_args(argv)
     a.raw_argv = list(sys.argv[1:] if argv is None else argv)
     if extras:
-        if getattr(a, "command", None) in ("launch", "connect"):
-            from strata_cli.launch import cmd as launch_cmd
-            print("strata: " + launch_cmd.unknown_option_message(a.command, extras, ap), file=sys.stderr)
-            return 2
         ap.error("unrecognized arguments: " + " ".join(extras))
     if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):
         if a.output == "jsonl":
