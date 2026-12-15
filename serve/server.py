@@ -2953,7 +2953,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     pos = cfg.get("effort_position", "start")
     if pos not in ("start", "end"):
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
-    if pos == "start":
+    if pos == "start" or cfg.get("arch") == "qwen4exp_q4_lite":
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -3324,7 +3324,7 @@ class Detokenizer:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
-        if text.endswith("пїЅ"):
+        if text.endswith("\ufffd"):
             return ""
         delta, self.sent = text[self.sent:], len(text)
         return delta
@@ -3447,6 +3447,7 @@ class Service:
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.script_ban = {}                          # the config's "ban_scripts" as {token id: -100} (logit_bias.script_ban)
+        self.qwen4 = getattr(tokenizer, "pre", None) == "qwen4" or getattr(template, "qwen4", False)
         self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
@@ -7041,7 +7042,7 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, qwen4=svc.qwen4)
             kw = {**svc.template_extras(req), **kw}
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
@@ -7266,7 +7267,7 @@ def make_handler(svc: Service):
             tools, names, skipped = responses_api.request_tools(req)
             force = forced_call(req.get("tool_choice"), tools)   # "required" / {"type": "function", "name": N}
             kw = {**svc.template_extras(req),
-                  **responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})}
+                  **responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, qwen4=svc.qwen4)}
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
@@ -7336,7 +7337,7 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, qwen4=svc.qwen4)
             kw = {**svc.template_extras(req), **kw}
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
@@ -7345,7 +7346,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, qwen4=svc.qwen4)
             kw = {**svc.template_extras(req), **kw}
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
@@ -7995,7 +7996,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
+                      "qwen4exp_q4_lite": "qwen4-35b-a3b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -8013,6 +8015,8 @@ MODEL_CARD_SAMPLING = {
 
 def model_card_sampling(arch, thinking) -> dict:
     """The model card's sampling for the family `arch` and the thinking state ({} for an unknown or unset family)."""
+    if arch == "qwen4exp_q4_lite":  # Qwen4 and Flash-Next have the same model-card sampling defaults
+        arch = "qwen4exp"
     sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
     return dict(sets["thinking" if thinking else "instruct"]) if sets else {}
 
@@ -8299,13 +8303,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        tok = ST.Tokenizer.from_pack(tpath)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")

@@ -77,9 +77,20 @@ curl -fsSL https://github.com/Asofwar/Strata-Turbo/releases/latest/download/inst
 | --- | --- | --- |
 | [Cyber-Tiel-Coder-35B-A3B](https://huggingface.co/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP) UD-IQ4_XS | `--family cyber-tiel` | по умолчанию в форке: думает короче, реже зацикливается |
 | [Huihui-Ornith-1.5-35B-A3B-abliterated](https://huggingface.co/mradermacher/Huihui-Ornith-1.5-35B-A3B-abliterated-i1-GGUF) i1-IQ4_XS | `--family ornith-abl` | то же качество в бенчмарках, медленнее |
+| [Qwen4-35B-A3B Abliterated от SC117](docs/QWEN4.ru.md) | `--family qwen4-abl` | IQ2_S или IQ3_XXS, кириллица в словаре MTP по умолчанию |
+| [Qwen4-35B-A3B от ISTA-DASLab](docs/QWEN4.ru.md) | `--family qwen4` | те же размеры и общая таблица n-грамм |
 | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (125B) | `START-HERE.bat`, выбрать размер | модель upstream: от 32 GB RAM и видеопамяти вместе, размеры в [docs/MODELS.md](docs/MODELS.md) |
 
-Для ответов на русском добавьте `--draft-vocab cyrillic`. Проверки качества: [EVAL.ru.md](docs/EVAL.ru.md),
+**Qwen4 Abliterated с русским словарём** доступен в этой версии исходного кода. Из папки проекта в PowerShell выполните
+
+```powershell
+.\START-HERE.bat --setup --yes --family qwen4-abl --model IQ2_S
+```
+
+В Linux замените `.\START-HERE.bat` на `./setup.sh`. Для первой установки оставьте около 60 ГБ на SSD.
+[Инструкция по Qwen4](docs/QWEN4.ru.md) описывает выбор размера, проверку ПК и установку из своих GGUF.
+
+Для других моделей можно включить кириллицу флагом `--draft-vocab cyrillic`. Проверки качества см. в [EVAL.ru.md](docs/EVAL.ru.md) и
 [AGENT-EVAL.ru.md](docs/AGENT-EVAL.ru.md).
 
 ## Подключение приложений

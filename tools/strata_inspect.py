@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import quantscope as qs  # noqa: E402
 
 FINGERPRINTS = ROOT / "data" / "gguf_fingerprints.json"
-ARCH = "qwen4exp"                                       # Qwen3.8-Flash-Next's general.architecture
+ARCH = "qwen4exp"                                       # shared by Qwen3.8-Flash-Next and Qwen4
 PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}         # model families Strata knows but does not run yet (T0)
 
 # the files setup installs: (family, model, ModelScope repository, file name prefix) - for --fingerprints
@@ -126,6 +126,23 @@ def verdict(fp: dict, table: dict) -> tuple[str, str]:
     return "untested", head + "; every tensor uses a quantization some file Strata runs has for it"
 
 
+def qwen4_verdict(arch, tensors, files):
+    """Qwen4 GSQ has the same architecture name as Flash-Next but a separate MTP block and PLE file."""
+    if arch != ARCH or len(files) != 1 or not any(t["name"] == "blk.40.nextn.eh_proj.weight" for t in tensors):
+        return None
+    sys.path.insert(0, str(ROOT))
+    from tools import qwen4_setup as q4
+    file = files[0]
+    for family, repo, pattern in (("qwen4-abl", q4.SC117, q4.ABL_FILE), ("qwen4", q4.ISTA, q4.FILE)):
+        for quant in ("IQ2_S", "IQ3_XXS"):
+            name = pattern.format(q=quant)
+            if Path(file.name).name == name and file.size == q4.PINS[repo][name][0]:
+                return "family", (f"Qwen4-35B-A3B matches --family {family} --model {quant}. "
+                                  f"Setup checks the SHA-256 and also needs {q4.PLE}.")
+    return "untested", ("Qwen4-35B-A3B layout. Setup accepts the pinned GSQ-RCO files with "
+                        "--family qwen4-abl (SC117) or --family qwen4 (ISTA-DASLab).")
+
+
 def make_fingerprints(out: Path) -> None:
     listing, table = {}, {}
     for fam, model, repo, prefix in KNOWN:
@@ -173,7 +190,7 @@ def main() -> None:
     arch, tensors = read_headers(fs)
     qs.summarize(name, tensors)
     fp = fingerprint(arch, tensors)
-    kind, sentence = verdict(fp, load_fingerprints())
+    kind, sentence = qwen4_verdict(arch, tensors, fs) or verdict(fp, load_fingerprints())
     print(f"\nStrata: {sentence}")
     sys.exit(0 if kind in ("known", "layout") else 2 if kind == "no" else 0)
 

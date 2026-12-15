@@ -426,13 +426,7 @@ def run_one(a, t, run_idx, tok, sandbox_root: Path):
 def load_tokenizer(path: Path):
     try:
         import strata_tokenizer as ST
-        vocab = json.loads((path / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (path / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((path / "token_type.json").read_text())
-        return ST.Tokenizer(tokens, merges, types)
+        return ST.Tokenizer.from_pack(path)
     except (OSError, ImportError, ValueError) as e:
         print(f"no tokenizer ({e}): reasoning tokens estimated as characters / 4", flush=True)
         return None

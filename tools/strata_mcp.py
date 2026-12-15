@@ -553,11 +553,12 @@ class Strata:
         if not d or model not in d["models"]:
             return None
         size_gb = d["sha256"][d["file"].format(q=model)][0] / 1e9
-        return {"about": d["models"][model]["about"], "download_gb": round(size_gb, 1), "ram_gb": d["models"][model]["ram_gb"],
+        download_gb = size_gb + sum(d.get("shared_files", {}).values()) / 1e9
+        return {"about": d["models"][model]["about"], "download_gb": round(download_gb, 1), "ram_gb": d["models"][model]["ram_gb"],
                 # the routed experts are ~93% of the file (setup.own_path_parallel_fits_all); the dense part and buffers ~1 GB
                 # more - or the measured figure where setup has one (the pack families)
                 "arena_gb": d["models"][model].get("arena_gb", round(size_gb * 0.93, 1)), "vision": bool(d.get("vision", True)),
-                "engine": OWN_PATH_ENGINE, "families": (family,)}
+                "engine": d.get("engine", OWN_PATH_ENGINE), "families": (family,)}
 
     def sizes_of(self, models, family) -> list:
         """The family's sizes as setup lists them: an experimental one last (never the default)."""
@@ -1226,10 +1227,12 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool) -
     try:
         own = (getattr(S, "OWN_PATH_FAMILIES", None) or {}).get(family)
         if own:                                         # Qwen3.6: the GGUF and the picture reader in the model's folder
-            folder = Path(models_dir) / (own["tag"] + model)
+            folder = Path(models_dir) / own.get("folder", own["tag"] + model)
             name = own["file"].format(q=model)
             out.append({"path": str(folder / name), "bytes": own["sha256"][name][0], "role": "model"})
-            if vision:
+            for shared, size in own.get("shared_files", {}).items():
+                out.append({"path": str(folder / shared), "bytes": size, "role": "model"})
+            if vision and own.get("mmproj"):
                 out.append({"path": str(folder / own["mmproj"]), "bytes": own["sha256"][own["mmproj"]][0], "role": "vision"})
             return out
         fam, d = S.FAMILIES[family], S.MODELS[model]
@@ -1476,7 +1479,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
          "annotations": {"readOnlyHint": False, "destructiveHint": True}},
         {"name": "strata_install", "title": "Install Strata",
          "description": "Install a Strata model on this PC by running Strata's setup non-interactively in the "
-                        "background (Python packages, the engine, a 58-111 GB model download, preparation, start "
+                        "background (Python packages, the engine, model files, preparation, start "
                         "script). Without confirm=true it only returns the plan (what would be downloaded, disk "
                         "space): show it to the user and call again with confirm=true once they agree. Returns at "
                         "once; call it again (no arguments needed) to see the progress, or with cancel=true to stop "
@@ -1484,7 +1487,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                         "After it finishes, start the model with strata_start.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
              "family": {"type": "string", "enum": list(families),
-                        "description": "qwen = Qwen3.8-Flash-Next (the original), swift = Swift 1.5 (thinks "
+                        "description": "qwen4-abl = SC117 Qwen4-35B-A3B Abliterated, qwen4 = ISTA-DASLab Qwen4, "
+                                       "qwen = Qwen3.8-Flash-Next (the original), swift = Swift 1.5 (thinks "
                                        "shorter), coder = the Coder (half the experts, ~32 GB RAM, for code), "
                                        "unsloth = Unsloth's 4- to 8-bit files (UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, "
                                        "UD-Q6_K_XL, Q8_0): every expert in RAM where they fit, else part of them read "
@@ -1577,7 +1581,13 @@ class Tools:
         self.s = strata
 
     def defs(self) -> list:
-        return tool_defs(*self.s.tables()[:3])
+        models, families, contexts, _ = self.s.tables()
+        sizes = dict(models)
+        for family in families:
+            if families[family].get("own_path"):
+                for size in self.s.sizes_of(models, family):
+                    sizes.setdefault(size, None)
+        return tool_defs(sizes, families, contexts)
 
     def call(self, name: str, args) -> dict:
         defs = {d["name"]: d for d in self.defs()}
@@ -1789,15 +1799,29 @@ class Tools:
                 raise ToolError("no model was given and none fits this PC: " + rec["why"])
             family, model = rec["family"], rec["model"]
             context = context or rec["context"]
+        elif family is None:
+            fams = [f for f in families if model in s.sizes_of(models, f)]
+            if not fams:
+                raise ToolError(f"unknown model {model}")
+            family = "qwen" if "qwen" in fams else fams[0]
+        if family not in families:
+            raise ToolError(f"unknown family {family}; the families: {', '.join(families)}")
+        setup = s.setup_module()
+        q4 = getattr(setup, "qwen4", None)
+        own_family = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
+        is_q4 = q4 and own_family and own_family.get("arch") == q4.ARCH
+        if is_q4:
+            vram = max((g["vram_gb"] for g in s.engine_gpus(hw)), default=0)
+            if model is None:
+                model = setup.own_path_size(own_family, hw.get("ram_gb") or 0, vram)
+            if context is None:
+                context = setup.own_path_context(own_family, vram)
+            if context > q4.CONTEXT:
+                raise ToolError(f"Qwen4 supports at most {q4.CONTEXT} tokens")
         elif model is None:
             sizes = s.sizes_of(models, family)
             model = rec["model"] if rec.get("family") == family else ("IQ3_XXS" if "IQ3_XXS" in sizes and
                                                                      hw.get("ram_gb", 0) >= 60 else sizes[0])
-        elif family is None:
-            fams = [f for f in families if model in s.sizes_of(models, f)]
-            family = "qwen" if "qwen" in fams else fams[0]
-        if family not in families:
-            raise ToolError(f"unknown family {family}; the families: {', '.join(families)}")
         sizes = s.sizes_of(models, family)
         if model not in sizes:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")
@@ -1818,9 +1842,14 @@ class Tools:
             vision = "yes" if can_read else "no"
         target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
         tag = (families[family].get("tag", "") + model)
-        have_dir = target / "models" / tag
+        have_dir = target / "models" / (q4.FOLDER if is_q4 else tag)
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir)   # a local folder: nothing to download
         need = (8 if partly else md["download_gb"] + 8) + (1 if vision in ("yes", "gpu", "cpu") else 0)
+        if is_q4:
+            files = expected_files(setup, family, model, have_dir.parent, False)
+            left = 0 if gguf_dir else sum(q4.remaining_bytes(Path(f["path"]), f["bytes"]) for f in files)
+            partly = left < sum(f["bytes"] for f in files)
+            need = left / 1e9 + q4.pack_space_gb(target / "packs" / tag.lower(), model) + 4  # runtime and tools
         free = s.disk_free(target)
         short = None
         if free is not None and free < need:
@@ -1833,7 +1862,7 @@ class Tools:
         own = bool(s.own_families().get(family))
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--low-ram", low_ram), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None)):
-            if own and flag in ("--kv", "--low-ram"):      # Flash-Next settings: Qwen3.6's engine path does not use them (setup would warn)
+            if own and (flag == "--low-ram" or (flag == "--kv" and not is_q4)):
                 continue
             if v is not None:
                 args += [flag, str(v)]
