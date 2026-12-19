@@ -60,9 +60,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from strata_control import acquisition
-from strata_control import draft_layer
-from strata_control import user_args
+from strata_control import acquisition, draft_layer, user_args
+from strata_control.components import Artifact, ComponentError
+from tools import qwen4_setup as qwen4
 
 ROOT = Path(__file__).resolve().parent
 # The desktop app runs this installer under Strata Control (its bundled Python, STRATA_CONTROL_INSTALL=1). The source
@@ -85,6 +85,7 @@ WIN = os.name == "nt"
 # day.  Every file has a fixed size and SHA-256 too (REPO_PINS); a revision the repository no longer has stops the
 # download (download()), unless a tester sets STRATA_ALLOW_UNPINNED=1.
 HF_REVISIONS = {
+    **qwen4.REVISIONS,
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",        # 2026-09-29
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d",   # 2026-10-07 (adds IQ3_S)
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
@@ -724,10 +725,13 @@ OWN_PATH_FAMILIES.update({
                    "kv_bytes_per_token": PACK_KV_BYTES_PER_TOKEN, "spec": 4, "tuned": PACK_TUNED},
 })
 
+OWN_PATH_FAMILIES.update(qwen4.families(hf))
+
 # Every model file Strata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
 # download when the server's size is not the pinned one.  The files are fetched from the commits in HF_REVISIONS.
 REPO_PINS = {
+    **qwen4.PINS,
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF": ISTA_FILES,
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": SWIFT_FILES,
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": CODER_FILES,
@@ -4769,7 +4773,7 @@ def previous_config(elsewhere_first: list, settings: dict):
 def own_path_config(cfg: dict) -> bool:
     """A config for a qwen35moe family (Qwen3.6, and the pack families): its --mtp is a draft count, or the model file's
     own draft layer - never an MTP folder whose token subset setup refreshes."""
-    return cfg.get("arch") in {d["arch"] for d in OWN_PATH_FAMILIES.values()}
+    return cfg.get("arch") == "qwen35moe"
 
 
 def choices_from_config(cfg_path: Path) -> dict:
@@ -4777,16 +4781,21 @@ def choices_from_config(cfg_path: Path) -> dict:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     tag = cfg_path.stem[len("strata-"):]
     own = next((f for f, d in OWN_PATH_FAMILIES.items() if tag.startswith(d["tag"])), None)
-    if own is not None:                                # Qwen3.6: its own sizes; no KV / images / projection settings
+    if own is not None:
         d = OWN_PATH_FAMILIES[own]
         size = next((m for m in d["models"] if m.lower() == tag[len(d["tag"]):].lower()), None)
         a = cfg.get("args", [])
-        ctx = a[a.index("--max-context") + 1] if "--max-context" in a and a.index("--max-context") + 1 < len(a) else None
+        ctx = flag_value(a, "--max-context")
         vis = cfg.get("vision")
-        return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
+        is_q4 = d["arch"] == qwen4.ARCH
+        kv = flag_value(a, "--kv") if is_q4 else None
+        reserve = flag_value(a, "--vram-reserve-mib") if is_q4 else None
+        return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None,
+                "kv": kv if kv in qwen4.KV_BYTES else None,
                 "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none", "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
-                "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
+                "cuda": 12 if config_toolkit(cfg) == 12 else None,
+                "vram_reserve_mib": int(reserve) if reserve and reserve.isdigit() else None}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     if model not in MODELS:                            # (sizes have no dash except UD-Q4_K_XL: the old rule)
@@ -5231,6 +5240,10 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
                                            cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
                                            12 if config_toolkit(cfg) == 12 else None)
+    if cfg.get("arch") == qwen4.ARCH and isinstance(gpu, list):
+        if len(gpu) > 1:
+            warn(f"Qwen4 runs on one GPU here, using GPU {gpu[0]} only")
+        gpu = gpu[0]
     if isinstance(gpu, list):                        # --gpus: saved, this model runs on these cards from now on
         check_gpus(gpu, found, yes=yes, named=True)
         cfg["gpu"], cfg["gpus_asked"] = gpu, True
@@ -5598,6 +5611,11 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     card gets the engine compiled for all of them, before the start.  A Pascal / Volta card added to a model on the
     CUDA 13 engine moves the model to the experimental CUDA 12 engine (CUDA 13 has no code for it)."""
     tk = config_toolkit(cfg)
+    if cfg.get("arch") == qwen4.ARCH:
+        # Never replace the separately compiled q4_lite program with the Flash-Next build.
+        if tk == 13 and not all(qwen4.cuda13_supported(g) for g in cards):
+            fail("this Qwen4 build does not cover the selected GPU", "run setup for this model with --cuda 12")
+        return cfg
     if tk == 13 and any(int(g["arch"]) < CUDA13_MIN_ARCH for g in cards):
         return use_cuda12(cards, cfg_path, cfg, yes)
     missing = [g for g in cards if not (engine_runs_on(g) if tk == 13 else engine_runs_on(g, tk))]
@@ -5668,8 +5686,13 @@ def write_run_script(model, cfg_path, port, open_browser=True):
              "--port", str(port)] + (["--open"] if open_browser else [])
     if WIN:
         script = home() / f"run-{model.lower()}.bat"
-        script.write_text("@echo off\r\ntitle Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
-                          " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n", encoding="utf-8")
+        # A directly launched .bat does not inherit START-HERE.bat's UTF-8 setting. Set the code page
+        # before cmd reads the first line with a Cyrillic path.
+        utf8 = any(model.startswith(d["tag"]) for d in OWN_PATH_FAMILIES.values() if d["arch"] == qwen4.ARCH)
+        prefix = 'chcp 65001 >nul\r\nset "PYTHONUTF8=1"\r\n' if utf8 else ""
+        script.write_text("@echo off\r\n" + prefix + "title Strata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
+                          " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n",
+                          encoding="utf-8", newline="" if utf8 else None)
     else:
         script = home() / f"run-{model.lower()}.sh"
         script.write_text("#!/bin/sh\ncd \"" + str(ROOT) + "\"\nexec " + " ".join(f'"{x}"' for x in serve) + "\n",
@@ -5788,8 +5811,10 @@ def own_path_context(fam: dict, vram_gb: float) -> int:
     return 32768 if vram_gb <= 16.5 else 65536 if vram_gb <= 24.5 else 131072
 
 
-def own_path_size(fam: dict, ram: float) -> str:
+def own_path_size(fam: dict, ram: float, vram_gb=None) -> str:
     """The recommended size: the largest file whose RAM need this PC has (the smallest when none fits)."""
+    if fam.get("arch") == qwen4.ARCH and vram_gb is not None and vram_gb < 18:
+        return "IQ2_S"
     fits = [m for m, d in fam["models"].items() if ram >= d["ram_gb"]]
     return max(fits, key=lambda m: fam["sha256"][fam["file"].format(q=m)][0]) if fits else next(iter(fam["models"]))
 
@@ -5896,90 +5921,74 @@ def own_path_parallel_note(a_parallel, fam: dict, model: str, vram_gb: float, ct
     return lines
 
 
-def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
-    """Steps 2-7 for a family with its own engine path (OWN_PATH_FAMILIES: Qwen3.6-35B-A3B): the size, the context, the
-    engine, the GGUF (pinned revision, size and SHA-256), the tokenizer from the GGUF, the config and the start
-    script.  The engine places the experts itself (every one in VRAM when they fit, else the most-used ones there and
-    the rest on the CPU), so there is no pack, profile or RAM budget to choose.  A "pack" family (Huihui-Ornith-1.5
-    abliterated, Cyber-Tiel-Coder) runs on Flash-Next's engine path instead: a Strata pack of the GGUF, int8 KV, the expert
-    cache with the Qwen3.6 profile and MTP drafts from the file's own draft layer (docs/QWEN36_PACK.md)."""
-    fam = OWN_PATH_FAMILIES[family]
+def qwen4_toolkit(a, gpu, cuda_tk):
+    """The two pinned Qwen4 binaries have their own architectures and minimum drivers."""
+    if platform.machine().lower() not in ("amd64", "x86_64") or not (WIN or sys.platform.startswith("linux")):
+        fail("the Qwen4 CUDA packages require Windows or Linux on x86-64")
+    version = tuple(int(v) for v in re.findall(r"\d+", str(gpu["driver"]))[:2])
+    if a.cuda in (None, "auto") and (not qwen4.cuda13_supported(gpu) or version < (580, 65)):
+        cuda_tk = 12
+    if cuda_tk == 13 and not qwen4.cuda13_supported(gpu):
+        fail("the Qwen4 CUDA 13 package has no code for this GPU", "use --cuda 12")
+    minimum = (580, 65) if cuda_tk == 13 else ((576, 2) if WIN else (575, 51))
+    if version < minimum:
+        fail(f"the Qwen4 CUDA {cuda_tk} build needs NVIDIA driver {minimum[0]}.{minimum[1]:02d} or newer")
+    return cuda_tk
+
+
+def prepare_qwen4(a, fam, model, cuda_tk, pack):
+    """Set up the GSQ-RCO text model, shared PLE table and its own CUDA engine."""
+    if CONTROL or getattr(a, "build", False):
+        fail("Qwen4 uses a separate prebuilt CUDA engine", "use START-HERE.bat or ./setup.sh without --build")
+    folder = Path(a.gguf_dir or a.models_dir).resolve()
+    if not a.gguf_dir:
+        folder = folder / fam["folder"]  # all four files share one 21.76 GB n-gram table
+    gguf = folder / fam["file"].format(q=model)
+    ple = folder / qwen4.PLE
+    if a.gguf_dir and not ple.exists():
+        ple = folder / "ngram" / qwen4.PLE
+    inputs = [(gguf, fam["hf"] + gguf.name, fam["sha256"][gguf.name]),
+              (ple, hf(qwen4.ISTA) + "ngram/" + ple.name, qwen4.PINS[qwen4.ISTA][ple.name])]
+    if a.gguf_dir:
+        for path, _, _ in inputs:
+            if not path.is_file():
+                fail(f"{path} is missing", f"put both GGUF files in {folder}, or drop --gguf-dir")
+
+    step(3, "Python packages")
+    pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES, "Strata runtime and GGUF preparation")
+    step(4, "the Qwen4 CUDA engine and preparation tools")
+    try:
+        eng, tools = qwen4.runtime(home() / "engine-qwen4", cuda_tk, download, drop_archive)
+        # Count both jobs together when downloads and generated weights share a drive.
+        need = 0 if a.gguf_dir else sum(qwen4.remaining_bytes(path, size) for path, _, (size, _) in inputs) / 1e9
+        extra = qwen4.pack_space_gb(pack, model)
+        pack.mkdir(parents=True, exist_ok=True)
+        if need:
+            folder.mkdir(parents=True, exist_ok=True)
+            if folder.stat().st_dev == pack.stat().st_dev:
+                extra += need
+            elif free_gb(folder) < need:
+                fail(f"Qwen4 needs another {need:.1f} GB in {folder}", "use --models-dir on a bigger drive")
+        if extra and free_gb(pack) < extra:
+            fail(f"Qwen4 needs another {extra:.1f} GB on the drive containing {pack}", "use --data-dir on a bigger drive")
+        step(5, "Qwen4 weights and n-gram table")
+        for path, url, (size, sha) in inputs:
+            if a.gguf_dir:
+                # Never remove or write finish marks next to files supplied by the user.
+                Artifact(path.name, None, sha, size).verify_file(path)
+            else:
+                download(url, path)
+                verify_sha256(path, size, sha)
+        step(6, "preparing the Qwen4 trunk, tokenizer and MTP draft layer")
+        qwen4.prepare(tools, gguf, pack, fam["sha256"][gguf.name][1], run)
+    except (OSError, ComponentError, subprocess.SubprocessError, ValueError) as exc:
+        fail(f"could not prepare Qwen4: {exc}")
+    return eng, ple
+
+
+def prepare_own_path(a, fam, model, tag, gpu, cuda_tk, vision):
+    """Qwen3.6 and the fork's qwen35moe pack families."""
     pack_path = bool(fam.get("pack"))
-    say()
-    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
-    ok(f"model: {fam['title']}")
-    if fam.get("license"):
-        say(f"  Its license: {fam['license']}")
-    if multi:
-        warn(f"{fam['title']} runs on one GPU so far: using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
-    names = list(fam["models"])
-    if a.model and a.model not in names:
-        fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
-    say()
-    for i, m in enumerate(names, 1):
-        d = fam["models"][m]
-        size = fam["sha256"][fam["file"].format(q=m)][0]
-        fit = "" if ram >= d["ram_gb"] else f"   <- needs {d['ram_gb']} GB RAM, you have {ram:.0f}"
-        say(f"  {i}) {m:10s} {d['about']}; download {size / 1e9:.1f} GB{fit}")
-    rec = own_path_size(fam, ram)
-    if not a.model:
-        say(f"  Recommended for {ram:.0f} GB of RAM: {rec} (the largest that fits; any size can be chosen)")
-    model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)],
-                                     str(names.index(rec) + 1), a.yes)) - 1]
-    if ram < fam["models"][model]["ram_gb"]:
-        confirm_risk(f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM; this PC has {ram:.0f} GB: the "
-                     "OS may page and it may not start", bool(a.model), a.yes,
-                     f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM",
-                     f"choose a smaller size, or --model {model} --yes to install it anyway", "  Install it anyway?")
-        warn(f"installing {model} with {ram:.0f} GB of RAM, as you chose")
-    ok(f"size: {model}")
-    tag = fam["tag"] + model
-    rec_ctx = own_path_context(fam, gpu.get("vram_gb", 0.0))
-    if a.context:
-        ctx = a.context
-    else:
-        ctxs = [c for c in CONTEXTS if c <= 262144]   # the model's trained length; no rope scaling on this path yet
-        if pack_path:                                  # int8 KV: the whole trained length fits beside the expert cache
-            rec_ctx = 262144 if gpu.get("vram_gb", 0.0) >= 15.5 else 131072
-        say()
-        say("  Context length = how much text the model can see at once. Its cache takes "
-            f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens, room the experts would use:")
-        for i, c in enumerate(ctxs, 1):
-            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your GPU)" if c == rec_ctx else ""))
-        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(rec_ctx) + 1),
-                           a.yes)) - 1]
-    if ctx > 262144:
-        warn(f"{ctx // 1024}K is past {fam['title']}'s trained 262,144 positions and this engine path has no rope "
-             "scaling yet: kept as you chose, but answers past 256K are untested")
-    ok(f"context: {ctx} tokens")
-    if fam.get("vision", True):
-        vision = own_path_vision(a, fam, gpu)
-    else:                                              # its encoder is untested here: no images
-        if a.vision in ("yes", "gpu", "cpu"):
-            warn(f"--vision {a.vision}: {fam['title']} has no image encoder setup offers yet: images off")
-        vision = "none"
-    ok("images: " + {"none": "off", "gpu": "on", "cpu": "on (encoder on the CPU)"}[vision])
-    vram_gb = float(gpu.get("vram_gb", 0.0))
-    par = getattr(a, "parallel", None)
-    par_said = False
-    if pack_path:                                      # one request at a time: --batch is not measured on the pack path
-        par_said = True
-    elif par is None and not a.yes:                    # offered, with its price; Enter keeps one at a time (never forced)
-        say()
-        for line in own_path_parallel_note(None, fam, model, vram_gb, ctx):
-            say("  " + line)
-        par_said = True
-        if own_path_parallel_recommend(fam, model, vram_gb, ctx):
-            n = int(ask("How many requests at once (1 = one at a time)?", [str(i) for i in range(1, PARALLEL_MAX + 1)],
-                        "1", a.yes))
-            par = n if n > 1 else None
-    if pack_path and (a.rope_scaling or a.rope_scale or a.resident_budget_gib is not None or
-                      a.low_ram not in (None, "auto")):
-        warn(f"--rope-scaling / --resident-budget-gib / --low-ram are not used for {fam['title']} yet")
-    elif not pack_path and (a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or
-                            a.low_ram not in (None, "auto")):
-        warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} "
-             "does not use them")
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     gguf = folder / fam["file"].format(q=model)
     size = fam["sha256"][gguf.name][0]
@@ -5994,7 +6003,6 @@ def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
 
     step(4, "the Strata engine")
     llama, eng, meta, lib_dirs, gpu, vision = engine_step(a, gpu, cuda_tk, vision)
-    reader = None
     if vision != "none" and not (eng / VEXE).exists():
         warn("this engine has no image encoder: images off (run setup again with --build to compile it)")
         vision = "none"
@@ -6042,10 +6050,138 @@ def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
     elif not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
             env=dict(os.environ, STRATA_GGUF_PY=str(llama / "gguf-py")))
+    return eng, lib_dirs, gpu, vision, gguf, mmproj, pack
+
+
+def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for a family with its own engine path (Qwen3.6 and Qwen4): the size, the context, the
+    engine, the GGUF (pinned revision, size and SHA-256), the tokenizer from the GGUF, the config and the start
+    script.  The engine places the experts itself (every one in VRAM when they fit, else the most-used ones there and
+    the rest on the CPU), so there is no pack, profile or RAM budget to choose.  A "pack" family (Huihui-Ornith-1.5
+    abliterated, Cyber-Tiel-Coder) runs on Flash-Next's engine path instead: a Strata pack of the GGUF, int8 KV, the expert
+    cache with the Qwen3.6 profile and MTP drafts from the file's own draft layer (docs/QWEN36_PACK.md)."""
+    fam = OWN_PATH_FAMILIES[family]
+    is_q4 = fam["arch"] == qwen4.ARCH
+    if is_q4:
+        if a.family != family:  # chosen in the menu after the PC check
+            cuda_tk = qwen4_toolkit(a, gpu, cuda_tk)
+        if a.context is not None and not 1 <= a.context <= qwen4.CONTEXT:
+            fail(f"Qwen4 needs a context between 1 and {qwen4.CONTEXT} tokens")
+        if a.parallel is not None and not 1 <= a.parallel <= PARALLEL_MAX:
+            fail(f"Qwen4 --parallel must be between 1 and {PARALLEL_MAX}")
+    pack_path = bool(fam.get("pack"))
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    if fam.get("license"):
+        say(f"  Its license: {fam['license']}")
+    if multi:
+        warn(f"{fam['title']} runs on one GPU so far: using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
+    names = list(fam["models"])
+    if a.model and a.model not in names:
+        fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
+    say()
+    for i, m in enumerate(names, 1):
+        d = fam["models"][m]
+        size = fam["sha256"][fam["file"].format(q=m)][0]
+        if is_q4:
+            size += sum(fam["shared_files"].values())
+        fit = "" if ram >= d["ram_gb"] else f"   <- needs {d['ram_gb']} GB RAM, you have {ram:.0f}"
+        say(f"  {i}) {m:10s} {d['about']}; download {size / 1e9:.1f} GB{fit}")
+    rec = own_path_size(fam, ram, gpu.get("vram_gb", 0))
+    if is_q4:
+        say(f"  Recommended for this PC: {rec}. The download includes a shared 21.76 GB table.")
+        say("  Preparing the model needs another 15.5-17.5 GB of disk space.")
+    elif not a.model:
+        say(f"  Recommended for {ram:.0f} GB of RAM: {rec} (the largest that fits; any size can be chosen)")
+    model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)],
+                                     str(names.index(rec) + 1), a.yes)) - 1]
+    if ram < fam["models"][model]["ram_gb"]:
+        confirm_risk(f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM; this PC has {ram:.0f} GB: the "
+                     "OS may page and it may not start", bool(a.model), a.yes,
+                     f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM",
+                     f"choose a smaller size, or --model {model} --yes to install it anyway", "  Install it anyway?")
+        warn(f"installing {model} with {ram:.0f} GB of RAM, as you chose")
+    ok(f"size: {model}")
+    tag = fam["tag"] + model
+    rec_ctx = own_path_context(fam, gpu.get("vram_gb", 0.0))
+    if a.context:
+        ctx = a.context
+    else:
+        ctxs = CONTEXTS + [qwen4.CONTEXT] if is_q4 else [c for c in CONTEXTS if c <= 262144]
+        if pack_path:                                  # int8 KV: the whole trained length fits beside the expert cache
+            rec_ctx = 262144 if gpu.get("vram_gb", 0.0) >= 15.5 else 131072
+        say()
+        say("  Context length = how much text the model can see at once. Its cache takes "
+            f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens, room the experts would use:")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your GPU)" if c == rec_ctx else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(rec_ctx) + 1),
+                           a.yes)) - 1]
+    if ctx > 262144 and not is_q4:
+        warn(f"{ctx // 1024}K is past {fam['title']}'s trained 262,144 positions and this engine path has no rope "
+             "scaling yet: kept as you chose, but answers past 256K are untested")
+    ok(f"context: {ctx} tokens")
+    if fam.get("vision", True):
+        vision = own_path_vision(a, fam, gpu)
+    else:                                              # its encoder is untested here: no images
+        if a.vision in ("yes", "gpu", "cpu"):
+            warn(f"--vision {a.vision}: {fam['title']} has no image encoder setup offers yet: images off")
+        vision = "none"
+    ok("images: " + {"none": "off", "gpu": "on", "cpu": "on (encoder on the CPU)"}[vision])
+    vram_gb = float(gpu.get("vram_gb", 0.0))
+    par = getattr(a, "parallel", None)
+    par_said = False
+    if pack_path or is_q4:                             # one request at a time: --batch is not measured on the pack path
+        par_said = True
+    elif par is None and not a.yes:                    # offered, with its price; Enter keeps one at a time (never forced)
+        say()
+        for line in own_path_parallel_note(None, fam, model, vram_gb, ctx):
+            say("  " + line)
+        par_said = True
+        if own_path_parallel_recommend(fam, model, vram_gb, ctx):
+            n = int(ask("How many requests at once (1 = one at a time)?", [str(i) for i in range(1, PARALLEL_MAX + 1)],
+                        "1", a.yes))
+            par = n if n > 1 else None
+    if (pack_path or is_q4) and (a.rope_scaling or a.rope_scale or a.resident_budget_gib is not None or
+                                 a.low_ram not in (None, "auto")):
+        warn(f"--rope-scaling / --resident-budget-gib / --low-ram are not used for {fam['title']} yet")
+    elif not (pack_path or is_q4) and (a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or
+                            a.low_ram not in (None, "auto")):
+        warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} "
+             "does not use them")
+    reader = None
+    if is_q4:
+        data, _ = data_folder_for(a)
+        pack = data / "packs" / tag.lower()
+        eng, ple = prepare_qwen4(a, fam, model, cuda_tk, pack)
+        lib_dirs = [str(eng)]
+    else:
+        eng, lib_dirs, gpu, vision, gguf, mmproj, pack = prepare_own_path(a, fam, model, tag, gpu, cuda_tk, vision)
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
-    if pack_path:
+    if is_q4:
+        previous = home() / f"strata-{tag.lower()}.json"
+        if not previous.is_file() and adopted is not None and adopted.name == previous.name:
+            previous = adopted
+        draft_vocab = a.draft_vocab or saved_draft_vocab(previous) or "cyrillic"
+        refresh_draft_vocab(pack / "mtp-rt", draft_vocab)
+        kv = a.kv or "int8"
+        reserve = a.vram_reserve_mib if a.vram_reserve_mib is not None else qwen4.vram_reserve(vram_gb, WIN)
+        slots = par or 1
+        stream_ram = fam["models"][model]["ram_gb"] + slots * ctx * qwen4.KV_BYTES[kv] / 1e9 + 1
+        auto_stream = ctx >= 131072 and vram_gb <= 16.5 and ram >= stream_ram
+        stream = a.kv_streaming == "on" or (a.kv_streaming == "auto" and auto_stream)
+        if stream and (ctx < 65536 or is_wsl()):
+            if a.kv_streaming == "on":
+                warn("Qwen4 KV streaming needs at least 64K context and a native Windows or Linux driver")
+            stream = False
+        if stream:
+            ok("KV streaming: older pages in RAM, 32K tokens on the GPU")
+        args = qwen4.engine_args(pack, ple, ctx, kv, reserve, stream, par)
+        ok(f"Qwen4: {kv} KV, VRAM reserve {reserve} MiB, draft vocabulary: {draft_vocab}")
+    elif pack_path:
         # Flash-Next's engine path: the pack, the Qwen3.6 expert profile, int8 KV, MTP drafts from the file's own draft
         # layer with the chosen token subset (the same tokenizer as Flash-Next's: data/'s subsets apply)
         draft_vocab = getattr(a, "draft_vocab", None) or saved_draft_vocab(home() / f"strata-{tag.lower()}.json") or "cjk"
@@ -6063,7 +6199,7 @@ def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
     if a.vram_reserve_mib is not None and pack_path:   # the pack path keeps it free itself
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
         ok(f"VRAM kept free for other programs: {a.vram_reserve_mib} MiB")
-    elif a.vram_reserve_mib is not None:           # VRAM left free for other programs: the experts take that much less
+    elif a.vram_reserve_mib is not None and not is_q4:  # VRAM left free for other programs: the experts take that much less
         vram = gpu.get("vram_gb", 0.0)
         if vram > 0:
             args += ["--expert-vram", f"{max(vram - 3.0 - a.vram_reserve_mib / 1024, 0):.1f}"]
@@ -6071,6 +6207,16 @@ def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+    if is_q4:
+        cfg["draft_vocab"] = draft_vocab
+        if a.mtp is not None:
+            cfg["mtp"] = a.mtp == "on"
+            draft_layer.apply(cfg)
+        cfg["expert_profile_save"] = str(pack / "learned-profile.bin")
+        cfg["reasoning_loop_recovery"] = "resample"
+        cfg["reasoning_close_retry"] = True
+        if model == "IQ2_S":
+            cfg["env"] = {"STRATA_SPEC_COST": "1"}
     if pack_path and fam.get("tuned"):
         cfg["env"] = {**fam["tuned"]["env"], **(cfg.get("env") or {})}
         cfg.update(fam["tuned"]["serve"])
@@ -6103,7 +6249,9 @@ def install_own_path(a, family, gpu, cuda_tk, multi, port, ram, adopted):
     elif getattr(a, "vision_tokens", None) is not None:
         warn("--vision-tokens: images are off, so it is not used")
     # requests at once ("parallel", opt-in): written only when given; the recommendation is said once
-    if par is not None:
+    if is_q4 and par is not None:
+        cfg["parallel"] = par
+    elif par is not None:
         if par >= 2:
             cfg["parallel"] = par
             for i, line in enumerate(own_path_parallel_note(par, fam, model, vram_gb, ctx)):
@@ -6141,7 +6289,8 @@ def main() -> int:
         pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--family", choices=list(FAMILIES) + list(OWN_PATH_FAMILIES),
-                    help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
+                    help="qwen4-abl = SC117 Qwen4-35B-A3B abliterated, qwen4 = ISTA Qwen4-35B-A3B, "
+                         "qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md)")
     ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in OWN_PATH_FAMILIES.values()
                                                                        for m in f["models"])])))
@@ -6244,10 +6393,8 @@ def main() -> int:
     ap.add_argument("--calibrate-context", type=int, metavar="TOKENS",
                     help="--calibrate-fork: the context to measure at (default 65536, at most the model's)")
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
-                    help="the draft layer's tokens: cjk = with Chinese, Japanese and Korean (default), en = English "
-                         "and code only (~110 MiB less VRAM, English answers 1-2%% faster), cyrillic = English, code "
-                         "and the Cyrillic script (Ukrainian, Russian... answers decode ~30%% faster), fr = English, "
-                         "code and French (French answers: 18%% more drafts accepted)")
+                    help="English and code in the draft layer plus Chinese, Japanese and Korean (cjk), Cyrillic "
+                         "(cyrillic, the default for Qwen4) or French (fr). Use en for English and code only.")
     ap.add_argument("--low-ram", choices=["auto", "on", "off", "resident", "mmap"], default="auto",
                     help="read the model's experts from one file in its folder instead of copying them all into RAM "
                          "(for a PC with a big GPU and little RAM); auto: when the experts would not fit the RAM. In "
@@ -6426,6 +6573,9 @@ def main() -> int:
         ok("GPUs: " + " + ".join(gpu_name(x) for x in chosen) + " together (the model's layers are split across them)")
     ok(f"GPU: {gpu['name']}, {gpu['vram_gb']:.1f} GB VRAM, compute capability {cc(gpu)}, driver {gpu['driver']}")
     cuda_tk, why = cuda_choice(gpu["archs"], a.cuda)   # one engine per model: its oldest card decides
+    q4_requested = OWN_PATH_FAMILIES.get(a.family, {}).get("arch") == qwen4.ARCH
+    if q4_requested:
+        cuda_tk = qwen4_toolkit(a, gpu, cuda_tk)
     if why:
         (warn if cuda_tk == 13 or str(a.cuda) == "12" else ok)(f"CUDA {cuda_tk}: {why}")
     min_driver = CUDA12_MIN_DRIVER if cuda_tk == 12 else MIN_DRIVER
@@ -6441,7 +6591,13 @@ def main() -> int:
     cpu, avx2, avx512 = cpu_info()
     need = min(d["ram_gb"] for d in MODELS.values() if not d.get("mem_total"))   # Gyro counts VRAM + RAM: not a RAM floor
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
-    if ram < need - 4 and not a.check and not low_ok:
+    if q4_requested:
+        models = OWN_PATH_FAMILIES[a.family]["models"]
+        if a.model and a.model not in models:
+            fail(f"{a.family} has no {a.model} model file", "choose one of: " + ", ".join(models))
+        need = models[a.model]["ram_gb"] if a.model else min(row["ram_gb"] for row in models.values())
+        low_ok = False
+    elif ram < need - 4 and not a.check and not low_ok:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
         # bigger GPU does not lower this.  The owner's rule: a stop by default, a risk the user can take (--model
         # with --yes, or y)
@@ -6478,6 +6634,16 @@ def main() -> int:
              "CPU's share of the experts runs on ggml-cpu's kernels, a few times slower than on an AVX2 CPU. "
              "See \"Older CPUs\" in docs/INSTALL.md")
         a.build = True
+    if a.check and q4_requested:
+        if a.build:
+            fail("Qwen4 needs AVX2 and its prebuilt CUDA engine")
+        fam = OWN_PATH_FAMILIES[a.family]
+        for model, row in fam["models"].items():
+            if a.model and model != a.model:
+                continue
+            say(f"  {fam['title']} {model}: ~{row['ram_gb']} GB RAM, "
+                + ("fits" if ram >= row["ram_gb"] else "tight"))
+        return 0 if ram >= need else 1
     if a.check:
         say()
         any_fits = False

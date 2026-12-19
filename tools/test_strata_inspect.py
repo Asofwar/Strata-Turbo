@@ -50,6 +50,18 @@ class Verdict(unittest.TestCase):
         self.assertIn("Qwen3.6-35B-A3B", sentence)
         self.assertIn("--family qwen36", sentence)
 
+    def test_qwen4_has_its_own_engine_and_a_shared_ngram_table(self):
+        tensors = [{"name": "blk.40.nextn.eh_proj.weight"}]
+        for family, name in (("qwen4-abl", "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"),
+                             ("qwen4", "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")):
+            files = [SI.qs.Source(name, 13_386_391_840)]
+            kind, msg = SI.qwen4_verdict("qwen4exp", tensors, files)
+            self.assertEqual(kind, "family")
+            self.assertIn(f"--family {family} --model IQ2_S", msg)
+            self.assertIn("ngram-Q8_0.gguf", msg)
+            self.assertIsNone(SI.qwen4_verdict("qwen4exp", [], files))
+            self.assertEqual(SI.qwen4_verdict("qwen4exp", tensors, [SI.qs.Source(name, 1)])[0], "untested")
+
     def test_expert_type_without_kernel(self):
         fp = self.fp("qwen/IQ3_S")
         fp["expert_bytes"] = {"IQ1_S": 30_000_000_000}

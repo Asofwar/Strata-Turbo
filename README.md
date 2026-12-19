@@ -76,9 +76,15 @@ Start it again with `START-HERE.bat`; update by running the one-liner again (or 
 | --- | --- | --- |
 | [Cyber-Tiel-Coder-35B-A3B](https://huggingface.co/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP) UD-IQ4_XS | `--family cyber-tiel` | the fork's default: thinks shorter, loops less |
 | [Huihui-Ornith-1.5-35B-A3B-abliterated](https://huggingface.co/mradermacher/Huihui-Ornith-1.5-35B-A3B-abliterated-i1-GGUF) i1-IQ4_XS | `--family ornith-abl` | same quality in the benchmarks, slower |
+| [SC117 Qwen4-35B-A3B Abliterated](docs/MODELS.md#qwen4-35b-a3b) | `--family qwen4-abl` | IQ2_S or IQ3_XXS, Cyrillic drafts by default |
+| [ISTA-DASLab Qwen4-35B-A3B](docs/MODELS.md#qwen4-35b-a3b) | `--family qwen4` | same sizes and shared n-gram table |
 | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (125B) | `START-HERE.bat`, pick a size | upstream's model: 32+ GB of RAM and VRAM together, sizes in [docs/MODELS.md](docs/MODELS.md) |
 
-For answers in Russian add `--draft-vocab cyrillic`. Quality checks: [EVAL.ru.md](docs/EVAL.ru.md),
+For Qwen4 Abliterated, run `.\START-HERE.bat --setup --yes --family qwen4-abl --model IQ2_S` from this checkout.
+On Linux use `./setup.sh` with the same flags. Allow 60 GB of SSD space for a first install.
+[Qwen4 guide in Russian](docs/QWEN4.ru.md).
+
+For Cyrillic drafts with other models add `--draft-vocab cyrillic`. See [EVAL.ru.md](docs/EVAL.ru.md) and
 [AGENT-EVAL.ru.md](docs/AGENT-EVAL.ru.md).
 
 ## Connect your apps

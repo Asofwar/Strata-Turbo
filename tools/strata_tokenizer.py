@@ -16,6 +16,7 @@ emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
 from __future__ import annotations
 
 import bisect
+import codecs
 import json
 import pathlib
 import sys
@@ -43,6 +44,7 @@ def bytes_to_unicode() -> dict[int, str]:
 
 
 BYTE_TO_UNICODE = bytes_to_unicode()
+BYTE_CHARMAP = "".join(BYTE_TO_UNICODE[b] for b in range(256))
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 
 # The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
@@ -127,6 +129,20 @@ class Tokenizer:
         return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
 
     # -------------------------------------------------------------- constructors
+    @classmethod
+    def from_pack(cls, directory) -> "Tokenizer":
+        """Load the GGUF pre-tokenizer choice too. Older packs have no tokenizer.json."""
+        path = pathlib.Path(directory)
+        vocab = json.loads((path / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for token, index in vocab.items():
+            tokens[index] = token
+        merges = (path / "merges.txt").read_text(encoding="utf-8").split("\n")
+        types = json.loads((path / "token_type.json").read_text(encoding="utf-8"))
+        metadata = path / "tokenizer.json"
+        cfg = json.loads(metadata.read_text(encoding="utf-8")) if metadata.is_file() else {}
+        return cls(tokens, merges, types, cfg.get("pre", "qwen35"), cfg.get("special_ids"))
+
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -226,13 +242,23 @@ class Tokenizer:
         for piece in self._re.findall(text):
             got = cache.get(piece)
             if got is None:
-                mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
-                for tok in self._bpe(mapped):
-                    i = self.ids.get(tok)
-                    if i is None:
-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                    got.append(i)
+                if self.pre == "qwen4":
+                    # The same byte alphabet in one C call, including multi-byte Cyrillic.
+                    mapped = codecs.charmap_decode(piece.encode("utf-8"), "strict", BYTE_CHARMAP)[0]
+                    # Qwen4's ignore_merges: a complete vocabulary piece wins over any merge rule.
+                    whole = self.ids.get(mapped)
+                else:
+                    mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
+                    whole = None
+                if whole is not None:
+                    got = [whole]
+                else:
+                    got = []
+                    for tok in self._bpe(mapped):
+                        i = self.ids.get(tok)
+                        if i is None:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                        got.append(i)
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
@@ -440,6 +466,8 @@ def extract(gguf_path, out_dir) -> dict:
         "pre_pattern": QWEN35_PATTERN,
         "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     }
+    if tk.pre == "qwen4":
+        cfg["ignore_merges"] = True
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
                                               sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")

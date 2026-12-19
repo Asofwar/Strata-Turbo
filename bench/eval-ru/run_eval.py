@@ -46,13 +46,7 @@ CHARS_PER_TOKEN = 3.2
 
 def load_tokenizer(path: Path):
     import strata_tokenizer as ST
-    vocab = json.loads((path / "vocab.json").read_text(encoding="utf-8"))
-    tokens = [None] * len(vocab)
-    for t, i in vocab.items():
-        tokens[i] = t
-    merges = (path / "merges.txt").read_text(encoding="utf-8").split("\n")
-    types = json.loads((path / "token_type.json").read_text())
-    return ST.Tokenizer(tokens, merges, types)
+    return ST.Tokenizer.from_pack(path)
 
 
 def body_arg(text):

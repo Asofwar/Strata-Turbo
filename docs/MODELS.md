@@ -7,7 +7,7 @@ makers' compressions). It also runs a smaller model, [Qwen3.6-35B-A3B](#qwen36-3
 
 > **On this page:** [Pick by memory](#pick-by-memory) · [Speed](#how-fast-is-each-size) · [The sizes](#the-sizes) ·
 > [Will it fit?](#will-it-fit) · [The versions](#the-versions) · [Qwen3.6](#qwen36-35b-a3b) ·
-> [Adding another model](#adding-or-switching-models)
+> [Qwen4](#qwen4-35b-a3b) · [Adding another model](#adding-or-switching-models)
 
 ## Pick by memory
 
@@ -231,6 +231,26 @@ START-HERE.bat --setup --family nvfp4 --model NVFP4-QAD
 
 For **OrcaRouter's Flash-Next Uncensored IQ3_XXS**, see the [manual compatibility setup](ORCA.md). It needs an
 explicit packing conversion and is not an installer menu option.
+
+## Qwen4-35B-A3B
+
+For text on one NVIDIA card, choose [SC117 Abliterated](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF)
+with `--family qwen4-abl` or [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+with `--family qwen4`. From this checkout run
+
+```sh
+./setup.sh --setup --yes --family qwen4-abl --model IQ2_S
+```
+
+On Windows use `.\START-HERE.bat` with the same flags. The two choices are IQ2_S (35.1 GB download)
+and IQ3_XXS (37.3 GB). Both include the same 21.76 GB Q8_0 n-gram table, downloaded once per model folder.
+Allow 60 GB of free SSD space for one installation including the prepared files. Setup checks the pinned sizes
+and SHA-256 digests. It installs [Strata's q4_lite CUDA engine](https://github.com/Niko1221/Strata/releases/tag/v0.2.30)
+in `engine-qwen4/` and uses the fork's existing HTTP server. The other model families keep their own engine.
+
+The native MTP layer uses the Cyrillic draft subset on first setup. Set `--draft-vocab en` for the English/code
+subset or `--mtp off` to disable the draft layer. The full output vocabulary is always available.
+See the [Russian setup guide](QWEN4.ru.md) for local GGUF names and memory settings.
 
 ## Qwen3.6-35B-A3B
 

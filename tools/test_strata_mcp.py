@@ -607,6 +607,28 @@ class Helpers(unittest.TestCase):
         self.assertEqual({x["on_this_pc"] for x in small["sizes"]}, {"does not fit"})
         self.assertEqual(s.sizes_of(s.tables()[0], "unsloth")[-1], "Q8_0")      # the Unsloth Flash-Next sizes are untouched
 
+    def test_qwen4_install_counts_the_shared_table_and_pack(self):
+        s = M.Strata(HERE.parent)
+        s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [
+            {"index": 0, "name": "x", "vram_gb": 16.0, "usable": True, "vendor": "nvidia"}], "cpu": {"avx2": True}}
+        s.disk_free = lambda p: 40.0
+        tools = M.Tools(s)
+        schema = next(d for d in tools.defs() if d["name"] == "strata_install")["inputSchema"]["properties"]
+        self.assertIn("IQ2_S", schema["model"]["enum"])
+        self.assertIn("qwen4-abl", schema["family"]["enum"])
+        with tempfile.TemporaryDirectory() as tmp:
+            s.data_dir = lambda: Path(tmp)
+            plan, args = tools.install_plan("qwen4-abl", None, None, None, "int8", None, None, None, None, None)
+            self.assertEqual((plan["model"], plan["context"], plan["download_gb"]), ("IQ2_S", 32768, 35.1))
+            self.assertEqual(plan["images"], "no")
+            self.assertIn("--kv", args)
+            self.assertIsNotNone(plan["disk_short"])
+            files = M.expected_files(s.setup_module(), "qwen4-abl", "IQ2_S", Path(tmp) / "models", False)
+            self.assertIn("abliterated", files[0]["path"])
+            self.assertEqual(Path(files[0]["path"]).parent, Path(plan["model_folder"]))
+            self.assertEqual(files[1]["bytes"], 21_760_487_616)
+            self.assertEqual(files[1], M.expected_files(s.setup_module(), "qwen4", "IQ3_XXS", Path(tmp) / "models", False)[1])
+
     def test_qwen36_install_plan(self):
         s = M.Strata(HERE.parent)
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "x", "vram_gb": 12.0, "usable": True, "vendor": "nvidia"}],
